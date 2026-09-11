@@ -289,6 +289,10 @@ async def test_account_center_shows_health_and_validates_toggle(database) -> Non
         body = await page.text()
         assert page.status == 200
         assert "冻结" in body and "Premium 到期日" in body
+        assert "部署推荐" in body
+        assert "2 核 / 4 GB / 20 GB SSD" in body
+        assert "香港、新加坡或日本" in body
+        assert "账号手机号地区不必与服务器地区一致" in body
         assert "const esc=" in body
 
         response = await client.get("/admin/api/accounts")

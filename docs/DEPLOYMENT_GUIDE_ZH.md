@@ -6,6 +6,210 @@
 
 ---
 
+## 0. 小白从购买 VPS 到安装成功
+
+这一节按顺序操作即可。命令中的 `VPS_IP`、文件名和账号信息需要替换成自己的内容，命令两侧不要加中文引号。
+
+### 第 1 步：购买 VPS
+
+在正规云服务器商购买一台按月付费的 Linux VPS。下单时这样选择：
+
+1. **系统镜像**：选择 Debian 12，或者 Ubuntu 22.04/24.04 LTS；不要选择 Windows、CentOS、宝塔镜像或应用市场镜像。
+2. **基础规格**：第一次使用选择 2 核 CPU、4 GB 内存、20 GB 以上 SSD。
+3. **网络**：需要公网 IPv4、可以出站访问 Telegram、Docker 软件源和 GitHub；建议至少 5 Mbps 带宽，图片/视频很多时选择更高带宽或更大流量包。
+4. **地区**：亚洲业务优先香港、新加坡或日本；最终以 Telegram 连接稳定、延迟低、丢包少为准。
+5. **登录方式**：小白可先选择 root 密码；会使用 SSH Key 时优先使用密钥。
+
+购买完成后，在服务商控制台记下这四项：
+
+```text
+公网 IP：例如 203.0.113.10
+SSH 端口：通常是 22
+登录用户：通常是 root，部分 Ubuntu 是 ubuntu
+登录密码或 SSH 私钥
+```
+
+如果购买页面只有内网 IP、共享端口或 NAT 端口映射，需要先在服务商控制台确认实际的公网 SSH 地址和端口。
+
+### 第 2 步：准备 Telegram 信息
+
+安装前准备：
+
+- Bot Token：在 Telegram 私聊 `@BotFather`，发送 `/newbot` 创建；
+- 管理员数字用户 ID：必须是纯数字，不是 `@用户名`；
+- 搬运用户账号的手机号；
+- 该账号的 API ID 和 API Hash，可在 `my.telegram.org` 的 API development tools 创建；
+- 如果账号开启了两步验证，还要准备两步验证密码。
+
+最简单的做法是安装时在“Telegram API_ID”处直接按回车，先让服务启动，再去网页后台添加和登录搬运账号。
+
+### 第 3 步：从 Windows 连接 VPS
+
+在 Windows 打开“终端”或 PowerShell，输入：
+
+```powershell
+ssh root@VPS_IP
+```
+
+如果 SSH 不是 22 端口：
+
+```powershell
+ssh -p SSH_PORT root@VPS_IP
+```
+
+第一次连接会询问是否信任主机，核对 IP 后输入 `yes`，再输入 VPS 密码。密码输入时屏幕不显示字符，输入完成按回车即可。看到类似 `root@server:~#` 的提示符就表示已经进入服务器。
+
+### 第 4 步：把 GitHub 源码放到服务器
+
+仓库是私有仓库时，直接匿名 `git clone` 会要求认证。小白推荐使用“下载 ZIP + 上传”的方式：
+
+1. 在已登录 GitHub 的浏览器打开项目主页；
+2. 点击 **Code → Download ZIP**；
+3. 假设下载得到 `Tg-bot-main.zip`，在自己电脑另开一个 PowerShell 上传：
+
+```powershell
+scp C:\Users\你的用户名\Downloads\Tg-bot-main.zip root@VPS_IP:/root/
+```
+
+如果 SSH 使用自定义端口，`scp` 使用大写 `-P`：
+
+```powershell
+scp -P SSH_PORT C:\Users\你的用户名\Downloads\Tg-bot-main.zip root@VPS_IP:/root/
+```
+
+回到已经登录 VPS 的终端，执行：
+
+```bash
+apt-get update
+apt-get install -y unzip
+rm -rf /root/Tg-bot-source
+mkdir -p /root/Tg-bot-source
+unzip /root/Tg-bot-main.zip -d /root/Tg-bot-source
+cd /root/Tg-bot-source/Tg-bot-main
+ls
+```
+
+`ls` 应该能看到 `INSTALL.sh`、`compose.yaml`、`Dockerfile`、`scripts` 和 `src`。
+
+会使用 GitHub SSH Key 的用户也可以直接克隆：
+
+```bash
+apt-get update
+apt-get install -y git
+git clone git@github.com:moyy001/Tg-bot.git
+cd Tg-bot
+```
+
+### 第 5 步：运行一键安装
+
+在源码根目录执行：
+
+```bash
+sudo bash INSTALL.sh
+```
+
+按下面的方式回答：
+
+```text
+Telegram API_ID：小白建议直接按回车，稍后在网页后台登录
+Bot Token：粘贴 BotFather 给出的完整 Token
+管理员 Telegram 用户 ID：填写自己的纯数字 ID
+```
+
+输入 Bot Token 等敏感内容时终端不显示字符，这是正常现象。脚本会自动安装 Docker、生成数据库密码和后台令牌、构建镜像、启动 PostgreSQL、执行数据库迁移并等待健康检查。首次构建通常需要几分钟，不要关闭终端。
+
+看到以下内容表示安装器已经完成：
+
+```text
+安装完成。
+项目目录：/opt/telegram-channel-relay
+Web 管理后台：http://127.0.0.1:8080/admin/
+后台访问令牌：一串随机字符
+```
+
+立即复制并保存“后台访问令牌”。以后也可以在服务器上查看：
+
+```bash
+sudo grep '^ADMIN_WEB_TOKEN=' /opt/telegram-channel-relay/.env
+```
+
+### 第 6 步：在自己电脑打开后台
+
+后台默认只允许通过服务器本机访问，不要直接把 8080 端口暴露到公网。在自己电脑新开一个 PowerShell，并保持窗口运行：
+
+```powershell
+ssh -N -L 18080:127.0.0.1:8080 root@VPS_IP
+```
+
+自定义 SSH 端口时：
+
+```powershell
+ssh -p SSH_PORT -N -L 18080:127.0.0.1:8080 root@VPS_IP
+```
+
+然后浏览器打开：
+
+```text
+http://127.0.0.1:18080/admin/
+```
+
+输入安装器生成的后台访问令牌。页面能打开并看到“搬运系统总览”，说明 Web 后台部署成功。
+
+### 第 7 步：在后台登录搬运账号
+
+进入 **账号中心 → 添加账号**，填写：
+
+1. 账号名称：方便自己识别，例如“主号”或“Premium 备用 1”；
+2. API ID：纯数字；
+3. API Hash：`my.telegram.org` 提供的字符串；
+4. 手机号：必须带国家区号；
+5. Premium 到期日：Telegram API 不提供准确到期日，这是选填的人工记录。
+
+点击“发送验证码”，在 Telegram 官方服务消息中查看验证码，再填写验证码和两步验证密码。出现“已连接”后，先让该账号加入来源和目标频道，并给目标频道发消息/媒体权限，然后点击“重新检测权限”。
+
+### 第 8 步：创建第一个测试任务
+
+1. 新建两个测试频道：一个来源、一个目标；
+2. 把搬运账号加入两个频道，并给目标频道发布消息权限；
+3. 私聊管理 Bot，发送 `/start`；
+4. 按 Bot 菜单创建 `来源 → 目标` 测试任务；
+5. 在来源频道发送一条文字、一组多图和一条带自定义表情的帖子；
+6. 检查目标频道是否无转发来源、文字替换是否正确、相册顺序和自定义表情是否保持；
+7. 在后台查看任务状态和核对记录，确认没有失败批次或顺序异常。
+
+真实频道上线前必须先用测试频道走完这一遍。
+
+### 第 9 步：确认服务健康
+
+在 VPS 执行：
+
+```bash
+cd /opt/telegram-channel-relay
+sudo bash scripts/doctor.sh
+sudo docker compose ps
+```
+
+`doctor.sh` 的关键项应显示 `[OK]`，`docker compose ps` 中 `app` 和 `db` 应为运行/健康状态。需要查看错误时执行：
+
+```bash
+sudo bash scripts/logs.sh
+```
+
+### 小白最容易踩的坑
+
+- 不要购买 Windows VPS；一键脚本面向 Debian/Ubuntu。
+- 不要把 `@username` 当成管理员数字 ID。
+- 不要把管理 Bot 当成搬运账号；真正读写频道的是后台登录的用户账号。
+- 所有参与某任务轮询的账号都要加入该任务的来源和目标频道。
+- 自定义表情任务至少要有一个可用 Premium 账号，建议两个。
+- 不要公开 `.env`、API Hash、Bot Token、StringSession、验证码、两步验证密码和后台令牌。
+- 不要把同一份 `.env` 同时运行在两台 VPS，也不要把 `app` 扩成多个副本。
+- 不要直接开放 PostgreSQL 端口；后台优先使用 SSH 隧道访问。
+- 服务器重启后 Docker 会自动拉起服务；仍建议运行一次 `doctor.sh` 检查。
+- 先用测试频道验收，再接入正式频道；大量历史消息不要一开始就设置为无间隔发送。
+
+---
+
 ## 1. 部署前要准备什么
 
 ### 1.1 服务器
@@ -26,6 +230,25 @@
 - 出站访问 Telegram 数据中心。
 
 PostgreSQL 没有映射到宿主机公网端口。
+
+#### 服务器配置、账号数量与地区推荐
+
+| 使用规模 | 推荐搬运账号 | 推荐服务器 | 推荐地区/线路 |
+| --- | --- | --- | --- |
+| 轻量：1–2 个任务、媒体较少 | 2 个（1 主用 + 1 备用）；有自定义表情时至少 1 个 Premium | 2 核 CPU、4 GB 内存、20 GB SSD | 亚洲业务优先香港、新加坡或日本 |
+| 标准：3–10 个并行任务 | 3–5 个；自定义表情较多时至少 2 个 Premium | 4 核 CPU、8 GB 内存、40 GB SSD | 选择到 Telegram 延迟低、丢包少且出站稳定的区域 |
+| 高负载：10 个以上任务、OCR/Logo 或大量媒体 | 6 个以上，按 FloodWait 和发送量继续增加 | 8 核 CPU、16 GB 内存、80 GB SSD，并提高带宽 | 优先稳定线路；目标受众在欧洲时可选择法兰克福等欧洲区域 |
+
+这些数字是上线起点，不是硬限制。任务并发、媒体大小、OCR/Logo 检测和 Telegram 限流都会改变资源需求；上线后应观察 CPU、内存、磁盘、网络和 FloodWait，再扩容账号或服务器。
+
+账号分配遵循以下规则：
+
+- 来源监听固定由主账号承担，目标发送账号由任务账号组轮询；
+- 参与某个任务轮询的账号都必须加入该任务的来源频道和目标频道；
+- 每个候选账号都必须能读取来源，并具备目标频道发消息和发媒体权限；
+- 搬运会员自定义表情时，任务组内至少保留一个可用 Premium 账号，建议两个以便故障切换；
+- 账号手机号地区不必与服务器地区一致，但应保持登录环境稳定，避免频繁切换国家、IP 或数据中心；
+- 服务器地区按网络质量选择，不按频道地区机械选择。部署后可用延迟、丢包和实际发送成功率做最终判断。
 
 ### 1.2 Telegram API_ID 和 API_HASH
 
@@ -85,6 +308,8 @@ API_HASH 和后面生成的 StringSession 都等同于账号敏感凭据，不�
 ## 2. 一键安装
 
 ### 2.1 上传源码
+
+如果源码来自 GitHub，优先按照“第 4 步：把 GitHub 源码放到服务器”操作。私有仓库需要登录后下载 ZIP，或预先配置 GitHub SSH Key；匿名克隆私有仓库不会成功。
 
 将交付的压缩包上传到服务器，例如：
 
