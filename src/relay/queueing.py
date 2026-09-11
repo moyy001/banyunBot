@@ -1,0 +1,430 @@
+from __future__ import annotations
+
+import mimetypes
+import shutil
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
+
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from relay.contracts import TelegramGateway
+from relay.domain import (
+    BatchPhase,
+    BatchStatus,
+    DeliveryOperationStatus,
+    MediaRef,
+    MessageBatch,
+    SourceMessage,
+    TextEntity,
+)
+from relay.models import DeliveryOperation, RelayBatch, RelayTask
+
+TERMINAL_BATCH_STATUSES = (BatchStatus.SUCCESS, BatchStatus.SKIPPED)
+BLOCKING_BATCH_STATUSES = (
+    BatchStatus.FAILED,
+    BatchStatus.AMBIGUOUS,
+    BatchStatus.UNSUPPORTED,
+)
+
+
+def batch_key(batch: MessageBatch) -> str:
+    if batch.grouped_id is not None:
+        return f"album:{batch.grouped_id}"
+    return f"message:{batch.first_message_id}"
+
+
+def operation_key(task_id: int, key: str) -> str:
+    return f"relay:{task_id}:{key}"
+
+
+def _serialize_entity(entity: TextEntity) -> dict[str, object]:
+    return {
+        "kind": entity.kind,
+        "offset": entity.offset,
+        "length": entity.length,
+        "data": entity.data,
+    }
+
+
+def _deserialize_entity(value: object) -> TextEntity:
+    if not isinstance(value, dict):
+        raise ValueError("invalid entity payload")
+    data = value.get("data")
+    return TextEntity(
+        kind=str(value["kind"]),
+        offset=int(value["offset"]),
+        length=int(value["length"]),
+        data=dict(data) if isinstance(data, dict) else {},
+    )
+
+
+def serialize_message(message: SourceMessage) -> dict[str, object]:
+    media: dict[str, object] | None = None
+    if message.media is not None:
+        if message.media.kind != "snapshot":
+            raise ValueError("media must be materialized before durable enqueue")
+        media = {
+            "kind": "snapshot",
+            "path": str(message.media.value),
+            "mime_type": message.media.mime_type,
+            "size_bytes": message.media.size_bytes,
+            "attributes": message.media.attributes,
+        }
+    return {
+        "chat_id": message.chat_id,
+        "message_id": message.message_id,
+        "date": message.date.astimezone(UTC).isoformat(),
+        "text": message.text,
+        "media": media,
+        "grouped_id": message.grouped_id,
+        "reply_to_message_id": message.reply_to_message_id,
+        "entities": [_serialize_entity(entity) for entity in message.entities],
+        "supported": message.supported,
+        "unsupported_reason": message.unsupported_reason,
+    }
+
+
+def deserialize_message(payload: object) -> SourceMessage:
+    if not isinstance(payload, dict):
+        raise ValueError("invalid message payload")
+    media_value = payload.get("media")
+    media = None
+    if isinstance(media_value, dict):
+        media = MediaRef(
+            "snapshot",
+            str(media_value["path"]),
+            str(media_value["mime_type"]) if media_value.get("mime_type") else None,
+            int(media_value["size_bytes"]) if media_value.get("size_bytes") is not None else None,
+            [dict(item) for item in media_value.get("attributes", []) if isinstance(item, dict)],
+        )
+    entities = payload.get("entities")
+    return SourceMessage(
+        chat_id=int(payload["chat_id"]),
+        message_id=int(payload["message_id"]),
+        date=datetime.fromisoformat(str(payload["date"])),
+        text=str(payload["text"]) if payload.get("text") is not None else None,
+        media=media,
+        grouped_id=int(payload["grouped_id"]) if payload.get("grouped_id") is not None else None,
+        reply_to_message_id=(
+            int(payload["reply_to_message_id"])
+            if payload.get("reply_to_message_id") is not None
+            else None
+        ),
+        entities=(
+            [_deserialize_entity(item) for item in entities] if isinstance(entities, list) else []
+        ),
+        supported=bool(payload.get("supported", True)),
+        unsupported_reason=(
+            str(payload["unsupported_reason"])
+            if payload.get("unsupported_reason") is not None
+            else None
+        ),
+    )
+
+
+def row_to_batch(row: RelayBatch) -> MessageBatch:
+    return MessageBatch(
+        task_id=row.task_id,
+        source_chat_id=row.source_chat_id,
+        messages=[deserialize_message(item) for item in row.payload],
+    ).ordered()
+
+
+async def materialize_batch(
+    gateway: TelegramGateway,
+    batch: MessageBatch,
+    snapshot_root: Path,
+    *,
+    max_media_bytes: int = 2 * 1024 * 1024 * 1024,
+    max_task_snapshot_bytes: int = 20 * 1024 * 1024 * 1024,
+) -> MessageBatch:
+    """Freeze text/entities/media at discovery so later source edits/deletes are irrelevant."""
+    frozen: list[SourceMessage] = []
+    key = batch_key(batch).replace(":", "-")
+    task_root = snapshot_root / str(batch.task_id)
+    destination = task_root / key
+    current_task_bytes = (
+        sum(item.stat().st_size for item in task_root.rglob("*") if item.is_file())
+        if task_root.exists()
+        else 0
+    )
+    for message in batch.ordered().messages:
+        if message.media is None:
+            frozen.append(replace(message, entities=list(message.entities)))
+            continue
+        destination.mkdir(parents=True, exist_ok=True)
+        suffix = mimetypes.guess_extension(message.media.mime_type or "") or ".bin"
+        path = destination / f"{message.message_id}{suffix}"
+        expected = message.media.size_bytes
+        if expected is not None and expected > max_media_bytes:
+            raise ValueError(f"media {message.message_id} exceeds MAX_MEDIA_BYTES")
+        if expected is not None and current_task_bytes + expected > max_task_snapshot_bytes:
+            raise ValueError(f"task {batch.task_id} exceeds MAX_TASK_SNAPSHOT_BYTES")
+        if (
+            expected is not None
+            and shutil.disk_usage(snapshot_root).free < expected + 64 * 1024 * 1024
+        ):
+            raise OSError("insufficient free disk space for media snapshot")
+        if not path.exists():
+            downloader = getattr(gateway, "download_media_to", None)
+            if downloader is not None:
+                size = int(await downloader(message, path, max_media_bytes))
+            else:
+                data = await gateway.read_media_bytes(message)
+                if len(data) > max_media_bytes:
+                    raise ValueError(f"media {message.message_id} exceeds MAX_MEDIA_BYTES")
+                path.write_bytes(data)
+                size = len(data)
+            current_task_bytes += size
+            if current_task_bytes > max_task_snapshot_bytes:
+                path.unlink(missing_ok=True)
+                raise ValueError(f"task {batch.task_id} exceeds MAX_TASK_SNAPSHOT_BYTES")
+        else:
+            size = path.stat().st_size
+            if size > max_media_bytes:
+                raise ValueError(f"media {message.message_id} exceeds MAX_MEDIA_BYTES")
+        frozen.append(
+            replace(
+                message,
+                media=MediaRef(
+                    "snapshot",
+                    str(path.resolve()),
+                    message.media.mime_type,
+                    size,
+                    [dict(item) for item in message.media.attributes],
+                ),
+                entities=list(message.entities),
+            )
+        )
+    return MessageBatch(batch.task_id, batch.source_chat_id, frozen).ordered()
+
+
+class BatchQueueRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def enqueue(self, batch: MessageBatch, phase: BatchPhase) -> RelayBatch:
+        batch.ordered()
+        key = batch_key(batch)
+        existing = await self.session.scalar(
+            select(RelayBatch).where(
+                RelayBatch.task_id == batch.task_id, RelayBatch.batch_key == key
+            )
+        )
+        if existing is not None:
+            return existing
+        unsupported = [message for message in batch.messages if not message.supported]
+        status = BatchStatus.UNSUPPORTED if unsupported else BatchStatus.QUEUED
+        reason = "; ".join(
+            message.unsupported_reason or f"message {message.message_id} unsupported"
+            for message in unsupported
+        )
+        row = RelayBatch(
+            task_id=batch.task_id,
+            source_chat_id=batch.source_chat_id,
+            batch_key=key,
+            grouped_id=batch.grouped_id,
+            source_first_message_id=batch.first_message_id,
+            source_last_message_id=batch.last_message_id,
+            source_time=min(message.date for message in batch.messages),
+            member_message_ids=[message.message_id for message in batch.messages],
+            payload=[serialize_message(message) for message in batch.messages],
+            phase=phase,
+            status=status,
+            error_code="UNSUPPORTED_MESSAGE_TYPE" if unsupported else None,
+            error_detail=reason or None,
+            operation_key=operation_key(batch.task_id, key),
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(row)
+                await self.session.flush()
+        except IntegrityError:
+            # Live events and the periodic gap scanner can discover the same Telegram batch.
+            # The unique key is authoritative; recover the winner instead of killing a worker.
+            existing_after_conflict = cast(
+                RelayBatch | None,
+                await self.session.scalar(
+                    select(RelayBatch).where(
+                        RelayBatch.task_id == batch.task_id, RelayBatch.batch_key == key
+                    )
+                ),
+            )
+            if existing_after_conflict is None:
+                raise
+            return existing_after_conflict
+        task = await self.session.get(RelayTask, batch.task_id)
+        if task is not None:
+            task.discovered_highwater = max(task.discovered_highwater or 0, batch.last_message_id)
+            task.high_water_message_id = task.discovered_highwater
+            if unsupported:
+                task.blocked_batch_id = row.id
+        return row
+
+    async def head(self, task_id: int) -> RelayBatch | None:
+        return cast(
+            RelayBatch | None,
+            await self.session.scalar(
+                select(RelayBatch)
+                .where(
+                    RelayBatch.task_id == task_id,
+                    RelayBatch.status.not_in(TERMINAL_BATCH_STATUSES),
+                )
+                .order_by(RelayBatch.source_first_message_id, RelayBatch.id)
+                .limit(1)
+                .with_for_update()
+            ),
+        )
+
+    async def last_success(self, task_id: int) -> RelayBatch | None:
+        return cast(
+            RelayBatch | None,
+            await self.session.scalar(
+                select(RelayBatch)
+                .where(RelayBatch.task_id == task_id, RelayBatch.status == BatchStatus.SUCCESS)
+                .order_by(RelayBatch.source_first_message_id.desc(), RelayBatch.id.desc())
+                .limit(1)
+            ),
+        )
+
+    async def mark_sending(self, row: RelayBatch) -> DeliveryOperation:
+        now = datetime.now(UTC)
+        row.status = BatchStatus.SENDING
+        row.sending_started_at = now
+        row.attempt_count += 1
+        operation = await self.session.scalar(
+            select(DeliveryOperation).where(DeliveryOperation.batch_id == row.id)
+        )
+        if operation is None:
+            operation = DeliveryOperation(
+                batch_id=row.id,
+                operation_key=row.operation_key,
+                status=DeliveryOperationStatus.STARTED,
+            )
+            self.session.add(operation)
+        else:
+            operation.status = DeliveryOperationStatus.STARTED
+            operation.attempt_count += 1
+            operation.error_detail = None
+        await self.session.flush()
+        return operation
+
+    async def mark_success(self, row: RelayBatch, target_ids: list[int]) -> None:
+        now = datetime.now(UTC)
+        row.status = BatchStatus.SUCCESS
+        row.target_message_ids = target_ids
+        row.completed_at = now
+        row.error_code = None
+        row.error_detail = None
+        operation = await self.session.scalar(
+            select(DeliveryOperation).where(DeliveryOperation.batch_id == row.id)
+        )
+        if operation is not None:
+            operation.status = DeliveryOperationStatus.CONFIRMED
+            operation.target_message_ids = target_ids
+        task = await self.session.get(RelayTask, row.task_id)
+        if task is not None:
+            if task.stats_day is None or task.stats_day.date() != now.date():
+                task.today_success_count = len(row.member_message_ids)
+                task.stats_day = now
+            else:
+                task.today_success_count += len(row.member_message_ids)
+            task.delivery_cursor = max(task.delivery_cursor or 0, row.source_last_message_id)
+            task.latest_processed_message_id = task.delivery_cursor
+            task.last_delivery_succeeded_at = now
+            task.blocked_batch_id = None
+
+    async def mark_failed(
+        self,
+        row: RelayBatch,
+        *,
+        code: str,
+        detail: str,
+        ambiguous: bool = False,
+    ) -> None:
+        row.status = BatchStatus.AMBIGUOUS if ambiguous else BatchStatus.FAILED
+        row.error_code = code[:100]
+        row.error_detail = detail[:8000]
+        operation = await self.session.scalar(
+            select(DeliveryOperation).where(DeliveryOperation.batch_id == row.id)
+        )
+        if operation is not None:
+            operation.status = (
+                DeliveryOperationStatus.AMBIGUOUS if ambiguous else DeliveryOperationStatus.FAILED
+            )
+            operation.error_detail = detail[:8000]
+        task = await self.session.get(RelayTask, row.task_id)
+        if task is not None:
+            task.blocked_batch_id = row.id
+            task.failure_count = await self.count_blocking(row.task_id)
+
+    async def retry(self, task_id: int, batch_id: int | None = None) -> int:
+        statement = (
+            update(RelayBatch)
+            .where(
+                RelayBatch.task_id == task_id,
+                RelayBatch.status.in_(BLOCKING_BATCH_STATUSES),
+            )
+            .values(
+                status=BatchStatus.QUEUED,
+                error_code=None,
+                error_detail=None,
+                sending_started_at=None,
+            )
+        )
+        if batch_id is not None:
+            statement = statement.where(RelayBatch.id == batch_id)
+        result = await self.session.execute(statement)
+        await self.session.execute(
+            update(RelayTask).where(RelayTask.id == task_id).values(blocked_batch_id=None)
+        )
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    async def skip(self, task_id: int, batch_id: int) -> bool:
+        row = await self.session.get(RelayBatch, batch_id)
+        if row is None or row.task_id != task_id or row.status not in BLOCKING_BATCH_STATUSES:
+            return False
+        row.status = BatchStatus.SKIPPED
+        row.completed_at = datetime.now(UTC)
+        task = await self.session.get(RelayTask, task_id)
+        if task is not None:
+            task.delivery_cursor = max(task.delivery_cursor or 0, row.source_last_message_id)
+            task.latest_processed_message_id = task.delivery_cursor
+            task.blocked_batch_id = None
+            task.failure_count = await self.count_blocking(task_id)
+        return True
+
+    async def recover_inflight(self) -> int:
+        rows = list(
+            await self.session.scalars(
+                select(RelayBatch).where(RelayBatch.status == BatchStatus.SENDING)
+            )
+        )
+        for row in rows:
+            await self.mark_failed(
+                row,
+                code="AMBIGUOUS_SEND_AFTER_RESTART",
+                detail=(
+                    "发送操作已开始但目标消息号尚未原子落库；为避免自动重复，任务已阻塞，"
+                    "需管理员核对后重试或跳过"
+                ),
+                ambiguous=True,
+            )
+        return len(rows)
+
+    async def count_blocking(self, task_id: int) -> int:
+        return int(
+            await self.session.scalar(
+                select(func.count())
+                .select_from(RelayBatch)
+                .where(
+                    RelayBatch.task_id == task_id,
+                    RelayBatch.status.in_(BLOCKING_BATCH_STATUSES),
+                )
+            )
+            or 0
+        )

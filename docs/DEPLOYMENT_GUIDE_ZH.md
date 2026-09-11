@@ -1,0 +1,821 @@
+# Telegram Channel Relay 生产部署教程
+
+本文从一台全新的 Linux 服务器开始，覆盖账号准备、一键安装、首次配置、升级、备份、恢复、监控、故障排查和迁移。默认部署方式是 **Docker Compose + PostgreSQL + 单应用副本**。
+
+> 重要口径：同一个 Telegram 用户 StringSession 只运行一个应用副本。不要把 `app` 扩成多个副本，也不要在两台服务器同时启动同一份 `.env`。
+
+---
+
+## 1. 部署前要准备什么
+
+### 1.1 服务器
+
+推荐：
+
+- Debian 12 或 Ubuntu 22.04/24.04 LTS；
+- 2 核 CPU、4 GB 内存起步；
+- OCR 和 Logo 检测任务较多时使用 4 核、8 GB；
+- 20 GB 以上 SSD；
+- 可访问 Telegram 和 Docker/PyPI 软件源；
+- 系统时间已启用 NTP。
+
+服务不监听公网 HTTP 端口，因此通常只需要：
+
+- 入站 SSH 端口；
+- 出站 DNS、HTTPS；
+- 出站访问 Telegram 数据中心。
+
+PostgreSQL 没有映射到宿主机公网端口。
+
+### 1.2 Telegram API_ID 和 API_HASH
+
+1. 用将要承担搬运任务的用户账号登录 `my.telegram.org`。
+2. 打开 API development tools。
+3. 创建一个应用。
+4. 保存数字格式的 `API_ID` 和字符串格式的 `API_HASH`。
+
+API_HASH 和后面生成的 StringSession 都等同于账号敏感凭据，不要截图发群，不要提交到 Git。
+
+### 1.3 管理 Bot Token
+
+1. 在 Telegram 私聊 `@BotFather`。
+2. 发送 `/newbot`。
+3. 按提示设置名称和用户名。
+4. 保存 Bot Token，格式通常类似 `数字:字符串`。
+
+建议：
+
+- Bot 只用于管理和提醒；
+- Bot 不需要加入来源频道；
+- 只有提醒发到频道时，才把 Bot 加入提醒频道并授予发消息权限；
+- 搬运内容由用户账号发送，不由 Bot 发送。
+
+### 1.4 管理员 Telegram 用户 ID
+
+`ADMIN_USER_IDS` 使用数字用户 ID，不是 `@username`。
+
+可采用下面任一方式取得：
+
+- 在可信的 Telegram 客户端或账号信息工具中查看自己的数字 ID；
+- 临时给新 Bot 发送一条消息，再调用 Bot API `getUpdates` 查看 `message.from.id`；
+- 使用自己信任的 ID 查询 Bot。
+
+多名管理员使用英文逗号连接：
+
+```text
+123456789,987654321
+```
+
+不要填频道 ID，也不要把 `@username` 填进去。
+
+### 1.5 用户账号频道权限
+
+承担搬运的用户账号必须：
+
+- 已加入每个来源频道；
+- 能读取指定起点及之后的历史消息；
+- 在每个目标频道具备发文字、图片、视频和文件权限；
+- 对广播频道通常应设为管理员并开启“发布消息”；
+- 对群组/超级群组至少不能处于禁言状态。
+
+目标权限属于**用户账号**，不是管理 Bot。
+
+---
+
+## 2. 一键安装
+
+### 2.1 上传源码
+
+将交付的压缩包上传到服务器，例如：
+
+```bash
+scp telegram-channel-relay-production.zip root@SERVER_IP:/root/
+```
+
+登录服务器：
+
+```bash
+ssh root@SERVER_IP
+```
+
+解压：
+
+```bash
+apt-get update
+apt-get install -y unzip
+mkdir -p /root/telegram-relay-source
+unzip /root/telegram-channel-relay-production.zip -d /root/telegram-relay-source
+cd /root/telegram-relay-source
+```
+
+确认当前目录能看到：
+
+```text
+compose.yaml
+Dockerfile
+pyproject.toml
+scripts/
+src/
+```
+
+### 2.2 执行安装器
+
+```bash
+sudo bash scripts/install.sh
+```
+
+安装器会依次完成：
+
+1. 检测 Debian/Ubuntu；
+2. 安装 Docker Engine 和 Docker Compose plugin；
+3. 复制源码到 `/opt/telegram-channel-relay`；
+4. 询问 API_ID、API_HASH、Bot Token、管理员 ID；
+5. 自动生成 64 个十六进制字符（256 bit）的 PostgreSQL 密码；
+6. 写入权限为 600 的 `.env`；
+7. 构建锁定版本的应用镜像；
+8. 必要时交互式生成 Telethon StringSession；
+9. 启动 PostgreSQL；
+10. 执行 Alembic 数据库迁移；
+11. 启动应用；
+12. 等待 Docker healthcheck 变为 healthy。
+
+输入 API_HASH、Bot Token、StringSession 时终端不回显，这是正常现象。
+
+安装成功后再次执行 `install.sh`，安装器会检测 `.install_complete`，保留现有 `.env` 和数据库口令，并提示改用 `update.sh`。如果首次安装中途失败，直接重跑同一命令；安装器会复用已经写入的强数据库口令，不会让已创建的数据卷和新配置失配。
+
+### 2.3 自动生成 StringSession
+
+安装器询问 StringSession 时直接按回车，会进入生成流程。
+
+随后输入：
+
+1. 用户账号手机号，带国家区号，例如 `+86138...`；
+2. Telegram 官方登录消息中的验证码；
+3. 如果账号开启了两步验证，再输入两步验证密码。
+
+生成结果直接写入安装目录临时文件，安装器读取后立刻删除临时文件，再重写 `.env`。
+
+Telegram 可能把登录验证码发送到已登录客户端，而不是短信。仔细查看 Telegram 官方服务消息。
+
+### 2.4 安装成功后
+
+运行体检：
+
+```bash
+cd /opt/telegram-channel-relay
+sudo bash scripts/doctor.sh
+```
+
+预期至少看到：
+
+```text
+[OK] Docker daemon
+[OK] Docker Compose 配置
+[OK] .env 权限为 600/400
+[OK] 数据库容器运行
+[OK] 应用容器健康
+[OK] 应用配置校验
+```
+
+然后私聊管理 Bot，发送：
+
+```text
+/start
+```
+
+白名单管理员会看到首页；其他账号的管理消息被过滤。
+
+---
+
+## 3. 手工 Docker 部署
+
+如果不想让脚本安装 Docker，也可以手工部署。
+
+### 3.1 安装 Docker
+
+先按 Docker 官方文档安装 Docker Engine、Buildx 和 Compose plugin，然后确认：
+
+```bash
+docker version
+docker compose version
+```
+
+### 3.2 创建部署目录
+
+```bash
+sudo mkdir -p /opt/telegram-channel-relay
+sudo cp -a . /opt/telegram-channel-relay/
+cd /opt/telegram-channel-relay
+```
+
+### 3.3 创建 `.env`
+
+```bash
+cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
+必须修改：
+
+```dotenv
+TELEGRAM_API_ID=123456
+TELEGRAM_API_HASH=你的API_HASH
+TELEGRAM_BOT_TOKEN=你的BotToken
+TELEGRAM_USER_SESSION=你的StringSession
+ADMIN_USER_IDS=你的数字用户ID
+POSTGRES_PASSWORD=高强度随机密码
+DATABASE_URL=postgresql+asyncpg://relay:同一个数据库密码@db:5432/relay
+```
+
+生成数据库密码：
+
+```bash
+openssl rand -hex 32
+```
+
+`POSTGRES_PASSWORD` 和 `DATABASE_URL` 内的密码必须一致。推荐使用十六进制密码，避免 URL 转义问题。
+
+### 3.4 单独生成 StringSession
+
+先把 `.env` 中 `TELEGRAM_USER_SESSION` 临时写为 `GENERATE_ME`，然后构建镜像：
+
+```bash
+docker compose build app
+```
+
+生成 Session：
+
+```bash
+docker compose run --rm --no-deps --entrypoint python app \
+  -m relay.session_tool \
+  --api-id 你的API_ID \
+  --api-hash 你的API_HASH
+```
+
+终端会打印 `TELEGRAM_USER_SESSION=...`。复制等号后的内容写入 `.env`，随后清理终端滚屏和 shell history 中可能出现的敏感信息。
+
+### 3.5 验证配置和启动
+
+```bash
+docker compose config --quiet
+docker compose build app
+docker compose up -d
+docker compose ps
+```
+
+查看启动日志：
+
+```bash
+docker compose logs -f --tail=200 app
+```
+
+应用容器启动命令会先执行：
+
+```text
+alembic upgrade head
+```
+
+迁移成功后才启动管理 Bot 和 MTProto 用户客户端。
+
+---
+
+## 4. 首次使用
+
+### 4.1 创建测试频道
+
+上线前先准备：
+
+- 一个测试来源频道；
+- 一个测试目标频道；
+- 可选的测试提醒频道。
+
+向测试来源依次发送：
+
+1. 纯文字；
+2. 带 caption 的单图；
+3. 3 张图片组成的相册；
+4. 视频；
+5. 普通文件；
+6. 含待替换关键词的文字；
+7. 含二维码的图片；
+8. 含 OCR 测试文字的图片。
+
+### 4.2 添加搬运任务
+
+1. 私聊管理 Bot；
+2. `/start`；
+3. 点击“添加搬运”；
+4. 从来源频道复制一条消息链接并发送给 Bot；
+5. 如果链接属于相册，系统自动从该相册第一成员开始；
+6. 选择“历史 + 实时”“仅历史”或“仅实时”；
+7. 历史模式选择发送节奏，默认推荐“完全按原频道时间差”；
+8. 从按钮中选择目标频道；
+9. 系统校验来源可读、目标可发和映射环路；
+10. “历史 + 实时”追完历史后进入 `running`；
+11. “仅历史”处理到创建时高水位后进入 `completed` 并自动停止；
+12. “仅实时”建立当前高水位基线，不发送链接之前的旧消息。
+
+公开频道链接通常形如：
+
+```text
+https://t.me/channel_username/123
+```
+
+私有频道内部链接通常形如：
+
+```text
+https://t.me/c/1234567890/123
+```
+
+用户账号必须已经加入该私有频道。
+
+### 4.3 检查“无来源”
+
+在目标频道打开新消息，确认它是目标频道创建的新消息，没有 Telegram 的“转发自”头。
+
+系统不会消除图片自身水印，也不会自动删除正文里的署名。正文和 caption 只能通过明确的文字替换规则处理。
+
+---
+
+## 5. 管理功能
+
+### 5.1 任务状态
+
+- `backfilling`：从安全起点追历史；
+- `catching_up`：补齐第一次高水位以后到第二次高水位；
+- `running`：实时运行；
+- `completed`：仅历史任务已按时间轴发送完毕；
+- `paused`：停止接收该任务，新消息在恢复时通过历史扫描补齐；
+- `error`：启动权限或任务编排异常，需要检查权限和日志。
+
+任务页的“搬运模式”支持运行后切换：
+
+- **补齐后转实时**：适合 `completed` 的仅历史任务；先从安全游标补齐到最新，再自动进入实时；
+- **切换为仅历史**：处理到切换时高水位后停止；
+- **从现在仅实时**：清空历史节奏锚点，以当前频道最新消息建立新基线，跳过切换前尚未搬运的旧消息。
+
+### 5.2 历史发送节奏
+
+任务页点击“历史发送节奏”可以设置：
+
+- **完全按原频道时间差（推荐）**：逐一比较相邻源消息的日期、小时、分钟和秒，目标端完整保留原始间隔；
+- **智能压缩**：原间隔除以 60，每批至少等待 1 秒、最多等待 300 秒；
+- **固定 5 秒/30 秒**：每条普通消息或每组相册使用固定间隔；
+- **自定义 source**：格式为 `source 倍率 最小秒 最大秒`，例如 `source 1 0 0` 表示原速且不设最大等待；
+- **自定义 fixed**：格式为 `fixed 秒数`，例如 `fixed 10`；
+- **立即发送**：取消历史等待。
+
+相册整体算一个批次。第一批立即发送；后续批次相对上一批计算。例如：
+
+```text
+源 A：8月23日 07:12
+源 B：8月25日 08:20  → 间隔 2天1小时8分钟
+源 C：8月26日 09:23  → 间隔 1天1小时3分钟
+```
+
+如果目标 A 在今天 10:00 发出，目标 B 会在 `2天1小时8分钟` 后发出，目标 C 再等待 `1天1小时3分钟`。整个时间轴平移到当前时间，不会把一个月历史一次性灌入目标频道。
+
+等待使用异步计时：同一任务保持严格顺序，其他任务继续并行。源时间锚点和目标实际发送锚点保存在 PostgreSQL；暂停、更新或服务器重启后，系统按计划发送时刻计算**剩余等待**，不会重新完整等待，也不会重启后立即抢发。
+
+### 5.3 文字替换
+
+普通替换：
+
+- 默认忽略大小写；
+- 匹配内容按普通文本解释；
+- 适合替换用户名、域名、固定文字。
+
+正则替换：
+
+- 保存前会编译验证；
+- 支持捕获组；
+- 按 priority 顺序执行。
+
+使用“测试替换”可以输入样本文字查看结果，不会触碰真实消息。
+
+### 5.4 图片检测
+
+OCR：输入要匹配的文字、用户名或域名。
+
+二维码：
+
+- 输入固定内容，只有内容匹配时提醒；
+- 输入 `*`，任意二维码都提醒。
+
+Logo：直接给 Bot 发送一张清晰模板图片，可在 caption 中写模板名称。模板保存到独立 Docker volume，不进入数据库备份；服务器迁移时要同时迁移 `relay_templates` volume。
+
+图片命中后的动作固定为：
+
+```text
+记录命中 + 发送提醒 + 原图片正常搬运
+```
+
+### 5.5 提醒
+
+支持：
+
+- Bot 私聊；
+- 指定提醒频道；
+- 私聊和频道两者。
+
+设置提醒频道后点击“测试提醒”。如果失败，检查：
+
+- Bot 是否加入提醒频道；
+- Bot 是否有发消息权限；
+- 频道 ID 是否以 `-100` 开头并完整填写。
+
+### 5.6 失败补搬
+
+自动重试耗尽后，消息保持 `failed`。任务继续处理后续消息，不会因为一个坏文件永久堵塞。
+
+“起点与补搬”页面只把 failed 标记为明确补搬。已经 success 的消息仍由唯一键保护，不会重复发送。
+
+补搬较老的 failed 消息时，恢复起点自动取：
+
+```text
+min(最新处理ID + 1, 最早显式补搬消息ID)
+```
+
+### 5.7 暂停与恢复
+
+暂停采用批次边界语义：当前已经开始的单条消息或相册先结束，再停止该任务。这样可避免把相册停在半组。
+
+恢复后从安全游标扫描，success 项自动跳过，暂停期间的新消息被补齐。
+
+---
+
+## 6. 日常运维
+
+所有命令在部署目录执行：
+
+```bash
+cd /opt/telegram-channel-relay
+```
+
+### 6.1 查看状态
+
+```bash
+sudo bash scripts/doctor.sh
+```
+
+### 6.2 实时日志
+
+```bash
+sudo bash scripts/logs.sh
+```
+
+只看错误：
+
+```bash
+docker compose logs --since=1h app | grep -Ei 'error|failed|exception'
+```
+
+查看 FloodWait：
+
+```bash
+docker compose logs --since=24h app | grep flood_wait
+```
+
+### 6.3 重启
+
+```bash
+docker compose restart app
+```
+
+重启后 stale processing 会进入安全恢复队列，success 由持久化唯一键保护。
+
+### 6.4 停止和启动
+
+```bash
+docker compose stop app
+docker compose start app
+```
+
+停止整个项目：
+
+```bash
+docker compose down
+```
+
+`down` 默认保留数据卷；不要随手加 `-v`。
+
+---
+
+## 7. 升级
+
+### 7.1 升级原则
+
+- 保留旧 `.env`；
+- 升级前自动备份；
+- 新镜像先构建；
+- 应用启动前自动跑迁移；
+- 健康检查通过才算升级完成。
+
+### 7.2 执行升级
+
+将新版本源码覆盖到部署目录，但不要覆盖 `.env`。然后：
+
+```bash
+cd /opt/telegram-channel-relay
+sudo bash scripts/update.sh
+```
+
+脚本会：
+
+1. 调用 `backup.sh`；
+2. 校验 Compose；
+3. 拉取基础镜像并重建 app；
+4. 更新容器；
+5. 等待 healthy；
+6. 输出容器状态。
+
+升级失败时先查看：
+
+```bash
+docker compose logs --tail=300 app
+```
+
+必要时使用上一版源码重新构建，并用升级前的 dump 恢复数据库。
+
+---
+
+## 8. 备份与恢复
+
+### 8.1 手工备份
+
+```bash
+sudo bash scripts/backup.sh
+```
+
+默认写入：
+
+```text
+/opt/telegram-channel-relay/backups/
+```
+
+每次生成：
+
+```text
+relay-YYYYMMDDTHHMMSSZ.dump
+relay-YYYYMMDDTHHMMSSZ.dump.sha256
+```
+
+指定目录：
+
+```bash
+sudo bash scripts/backup.sh /mnt/secure-backups/telegram-relay
+```
+
+### 8.2 定时备份
+
+编辑 root crontab：
+
+```bash
+sudo crontab -e
+```
+
+每天凌晨 3 点备份：
+
+```cron
+0 3 * * * cd /opt/telegram-channel-relay && bash scripts/backup.sh /mnt/secure-backups/telegram-relay >> /var/log/telegram-relay-backup.log 2>&1
+```
+
+定期把备份复制到另一台机器或对象存储。只放在同一块硬盘上不算完整灾备。
+
+### 8.3 恢复
+
+```bash
+sudo bash scripts/restore.sh backups/relay-20260830T030000Z.dump
+```
+
+脚本会：
+
+1. 校验 SHA-256；
+2. 要求输入 `RESTORE`；
+3. 先备份当前数据库；
+4. 停止 app；
+5. 清理并恢复 PostgreSQL；
+6. 启动 app；
+7. 等待健康检查。
+
+### 8.4 Logo 模板备份
+
+数据库 dump 不含 Docker volume 中的 Logo 图片。额外备份：
+
+```bash
+docker run --rm \
+  -v telegram-channel-relay_relay_templates:/data:ro \
+  -v "$PWD/backups:/backup" \
+  alpine sh -c 'tar czf /backup/logo-templates.tar.gz -C /data .'
+```
+
+实际 volume 前缀可通过下面命令确认：
+
+```bash
+docker volume ls | grep relay_templates
+```
+
+---
+
+## 9. 迁移到新服务器
+
+1. 在旧服务器执行数据库备份；
+2. 备份 Logo 模板 volume；
+3. 安全复制 `.env`；
+4. 停止旧服务器 app，确保同一 Session 单活；
+5. 在新服务器安装同版本源码；
+6. 放入原 `.env`，权限设为 600；
+7. 启动 db；
+8. 恢复数据库；
+9. 恢复 Logo 模板；
+10. 启动 app；
+11. 执行 doctor；
+12. 用测试来源发消息验证实时链路。
+
+旧服务器 app 停止以前，不要启动新服务器 app。
+
+---
+
+## 10. 安全维护
+
+### 10.1 文件权限
+
+```bash
+chmod 700 /opt/telegram-channel-relay
+chmod 600 /opt/telegram-channel-relay/.env
+```
+
+### 10.2 Secret 轮换
+
+Bot Token 泄露：
+
+1. 在 BotFather 撤销旧 Token；
+2. 把新 Token 写入 `.env`；
+3. `docker compose up -d --force-recreate app`。
+
+StringSession 泄露：
+
+1. 在 Telegram 设置中终止相关登录会话；
+2. 重新生成 StringSession；
+3. 更新 `.env`；
+4. 重建 app。
+
+API_HASH 泄露时按 Telegram 开发者后台能力处理，并同步更新部署配置。
+
+### 10.3 日志
+
+应用不主动打印 API_HASH、Bot Token 和 StringSession。仍应限制 Docker 日志和服务器 root 权限。
+
+Docker 日志已设置轮转：
+
+- app：20 MB × 5；
+- db：20 MB × 3。
+
+### 10.4 防火墙
+
+示例 UFW：
+
+```bash
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow OpenSSH
+ufw enable
+```
+
+该服务本身没有公网 Web 管理端口。
+
+---
+
+## 11. 常见故障
+
+### 11.1 应用一直 restarting
+
+```bash
+docker compose ps
+docker compose logs --tail=300 app
+```
+
+常见原因：
+
+- `.env` 缺字段；
+- DATABASE_URL 密码和 POSTGRES_PASSWORD 不一致；
+- StringSession 失效；
+- Alembic 迁移失败；
+- 用户账号被限制；
+- 服务器访问 Telegram 失败。
+
+### 11.2 `TELEGRAM_USER_SESSION is not an authorized user session`
+
+StringSession 无效或对应登录会话已终止。重新执行 session tool，更新 `.env` 后：
+
+```bash
+docker compose up -d --force-recreate app
+```
+
+### 11.3 添加任务时找不到目标频道
+
+检查用户账号：
+
+- 是否加入目标频道；
+- 是否有发布消息权限；
+- 是否能发图片/视频/文件；
+- 权限修改后是否重新打开添加流程。
+
+### 11.4 任务进入 error
+
+```bash
+docker compose logs --since=30m app
+```
+
+检查来源访问、目标发送权限、Session、频道是否被删除、账号是否被移除。修正后在 Bot 中暂停再恢复。
+
+### 11.5 FloodWait 很多
+
+FloodWait 是 Telegram 服务端要求的等待。系统按返回秒数等待后继续。
+
+可降低：
+
+- 同时 backfill 的任务数；
+- 新建任务的历史范围；
+- 短时间内的大量任务创建；
+- 图片检测并发压力。
+
+修改：
+
+```dotenv
+MAX_TASK_CONCURRENCY=2
+```
+
+然后重建 app。
+
+### 11.6 OCR 中文识别效果差
+
+镜像已安装英语和简体中文语言包，默认：
+
+```dotenv
+TESSERACT_LANG=eng+chi_sim
+```
+
+检查图片分辨率、旋转、背景、压缩质量。OCR 属于概率检测，先用测试图校准关键词。
+
+### 11.7 二维码检测报 libzbar 错误
+
+官方 Dockerfile 已安装 `libzbar0`。如果使用自制镜像，补装：
+
+```bash
+apt-get install -y libzbar0
+```
+
+### 11.8 某个媒体持续 failed
+
+可能原因：
+
+- protected content；
+- 文件引用过期；
+- 文件类型受限；
+- 目标权限不足；
+- Telegram 已接受但客户端响应中断形成不确定结果。
+
+先查看任务运行记录和容器日志，再决定补搬。不要反复点击补搬制造目标重复风险。
+
+### 11.9 healthcheck unhealthy
+
+健康探针检查维护协程写入的 heartbeat 文件。执行：
+
+```bash
+docker compose exec -T app python -m relay.cli health
+docker compose logs --tail=200 app
+```
+
+如果主事件循环被长时间阻塞、应用崩溃或维护协程停止，heartbeat 会过期。
+
+---
+
+## 12. 上线验收清单
+
+在真实生产频道上线前逐项确认：
+
+- [ ] doctor 全部通过；
+- [ ] 管理 Bot 只有白名单管理员能操作；
+- [ ] 用户账号能读来源历史；
+- [ ] 用户账号能向目标发文字、图片、视频和文件；
+- [ ] 普通消息从指定起点开始；
+- [ ] 相册中间成员链接被归一到相册第一条；
+- [ ] 目标相册成员顺序正确；
+- [ ] 目标消息没有 forward 来源头；
+- [ ] backfill 期间持续发实时消息，最终零漏；
+- [ ] 重启后 success 不重复；
+- [ ] 暂停期间消息在恢复后补齐；
+- [ ] 文字普通替换和正则替换符合预期；
+- [ ] OCR、二维码、Logo 命中时提醒且原图继续搬运；
+- [ ] 提醒私聊、频道和两者均测试；
+- [ ] failed 能提醒并显式补搬；
+- [ ] 来源编辑/删除不影响目标；
+- [ ] 数据库备份成功；
+- [ ] 在隔离环境实际演练过恢复；
+- [ ] `.env` 权限为 600；
+- [ ] 备份复制到另一故障域；
+- [ ] 同一 StringSession 只有一个运行实例。
+
+全部通过后，再把生产来源映射加入系统。

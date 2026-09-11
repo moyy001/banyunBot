@@ -1,0 +1,60 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - relay_backups:/data/backups
+      - relay_tmp:/tmp/telegram-relay
+      - relay_templates:/data/logo-templates
+      - relay_snapshots:/data/relay-snapshots
+      - relay_accounts:/data/accounts
+    ports:
+      - "${ADMIN_WEB_BIND_ADDRESS:-127.0.0.1}:${ADMIN_WEB_PORT:-8080}:${ADMIN_WEB_PORT:-8080}"
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "python", "-m", "relay.cli", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-relay}
+      POSTGRES_USER: ${POSTGRES_USER:-relay}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - relay_db:/var/lib/postgresql/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+volumes:
+  relay_db:
+  relay_backups:
+  relay_tmp:
+  relay_templates:
+  relay_snapshots:
+  relay_accounts:

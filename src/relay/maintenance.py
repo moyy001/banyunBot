@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import structlog
+from sqlalchemy import delete, select
+
+from relay.config import Settings
+from relay.db import Database
+from relay.domain import BatchStatus
+from relay.models import AuditLog, BotConversation, DetectionEvent, RelayAuditRun, RelayBatch
+from relay.repositories import MaintenanceRepository, ProcessingRepository, affected_rows
+
+log = structlog.get_logger()
+
+
+class MaintenanceService:
+    def __init__(self, database: Database, settings: Settings) -> None:
+        self.database = database
+        self.settings = settings
+
+    async def startup_recover(self) -> int:
+        cutoff = datetime.now(UTC) - timedelta(minutes=self.settings.stale_processing_minutes)
+        async with self.database.session() as session:
+            recovered = await ProcessingRepository(session).recover_stale(cutoff)
+        if recovered:
+            await log.awarning("stale_processing_recovered", count=recovered)
+        return recovered
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await self._cycle()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await log.aerror(
+                    "maintenance_cycle_failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            await asyncio.sleep(self.settings.maintenance_interval_seconds)
+
+    async def _cycle(self) -> None:
+        now = datetime.now(UTC)
+        log_cutoff = now - timedelta(days=self.settings.log_retention_days)
+        snapshot_cutoff = now - timedelta(days=self.settings.snapshot_retention_days)
+        async with self.database.session() as session:
+            purged_logs = await MaintenanceRepository(session).purge_logs(log_cutoff)
+            purged_audits = affected_rows(
+                await session.execute(
+                    delete(RelayAuditRun).where(RelayAuditRun.completed_at < log_cutoff)
+                )
+            )
+            purged_detections = affected_rows(
+                await session.execute(
+                    delete(DetectionEvent).where(DetectionEvent.created_at < log_cutoff)
+                )
+            )
+            purged_admin_audit = affected_rows(
+                await session.execute(delete(AuditLog).where(AuditLog.created_at < log_cutoff))
+            )
+            expired_fsm = await session.execute(
+                delete(BotConversation).where(BotConversation.expires_at < now)
+            )
+            purged_fsm = affected_rows(expired_fsm)
+            snapshot_rows = list(
+                (
+                    await session.execute(
+                        select(RelayBatch.id, RelayBatch.payload).where(
+                            RelayBatch.status.in_([BatchStatus.SUCCESS, BatchStatus.SKIPPED]),
+                            RelayBatch.completed_at.is_not(None),
+                            RelayBatch.completed_at < snapshot_cutoff,
+                        )
+                    )
+                ).all()
+            )
+        purged_snapshots = await asyncio.to_thread(
+            self._purge_snapshot_files,
+            [tuple(row) for row in snapshot_rows],
+            self.settings.media_snapshot_dir,
+        )
+        self.settings.health_file.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.health_file.touch()
+        if any(
+            (
+                purged_logs,
+                purged_fsm,
+                purged_audits,
+                purged_detections,
+                purged_admin_audit,
+                purged_snapshots,
+            )
+        ):
+            await log.ainfo(
+                "maintenance_cleanup",
+                purged_logs=purged_logs,
+                purged_fsm=purged_fsm,
+                purged_audits=purged_audits,
+                purged_detections=purged_detections,
+                purged_admin_audit=purged_admin_audit,
+                purged_snapshots=purged_snapshots,
+            )
+
+    @staticmethod
+    def _purge_snapshot_files(
+        rows: list[tuple[int, list[dict[str, object]]]], snapshot_root: Path
+    ) -> int:
+        root = snapshot_root.resolve()
+        purged = 0
+        for _, payload in rows:
+            for item in payload:
+                media = item.get("media")
+                if not isinstance(media, dict) or media.get("kind") != "snapshot":
+                    continue
+                candidate = Path(str(media.get("path", ""))).resolve()
+                if candidate == root or root not in candidate.parents:
+                    continue
+                try:
+                    candidate.unlink(missing_ok=False)
+                except FileNotFoundError:
+                    continue
+                purged += 1
+                parent = candidate.parent
+                while parent != root and root in parent.parents:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+        return purged

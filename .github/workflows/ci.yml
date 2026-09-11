@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install system test tools
+        run: sudo apt-get update && sudo apt-get install -y shellcheck libzbar0
+      - name: Install project
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - name: Static and unit tests
+        run: sh scripts/test.sh
+      - name: Migration round trip
+        env:
+          TELEGRAM_API_ID: "12345"
+          TELEGRAM_API_HASH: "0123456789abcdef0123456789abcdef"
+          TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN"
+          TELEGRAM_USER_SESSION: "TEST_SESSION"
+          ADMIN_USER_IDS: "10001"
+          DATABASE_URL: "sqlite+aiosqlite:///./migration-ci.db"
+        run: |
+          python -m alembic upgrade head
+          python -m alembic check
+          python -m alembic downgrade base
+          python -m alembic upgrade head
