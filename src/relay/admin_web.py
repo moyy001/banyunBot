@@ -14,13 +14,23 @@ from aiohttp import web
 from sqlalchemy import func, select
 
 from relay.account_pool import WebAccountLoginService
+from relay.config import Settings
 from relay.contracts import TelegramGateway
 from relay.db import Database
 from relay.domain import AuditScope, BatchStatus, TaskStatus
 from relay.models import AuditLog, RelayAuditRun, RelayBatch, RelayTask, RunLog
+from relay.operator_tools import (
+    PreviewNotFound,
+    health_payload,
+    page_args,
+    preview_payload,
+    setup_payload,
+)
+from relay.operator_ui import OPERATOR_HTML
 from relay.queueing import BatchQueueRepository
 from relay.reconciliation import RelayReconciler
 from relay.repositories import ProcessingRepository
+from relay.rules import CustomEmojiInvariantError, InvalidRule
 from relay.supervisor import RelaySupervisor
 
 log = structlog.get_logger()
@@ -109,6 +119,8 @@ class AdminWebService:
         port: int,
         token: str,
         cookie_secure: bool,
+        settings: Settings | None = None,
+        bot_probe: Callable[[], Awaitable[object]] | None = None,
     ) -> None:
         self.enabled = enabled
         self.host = host
@@ -122,6 +134,8 @@ class AdminWebService:
             account_login,
             token=token,
             cookie_secure=cookie_secure,
+            settings=settings,
+            bot_probe=bot_probe,
         )
         self._runner: web.AppRunner | None = None
 
@@ -153,6 +167,8 @@ def create_admin_app(
     *,
     token: str,
     cookie_secure: bool = False,
+    settings: Settings | None = None,
+    bot_probe: Callable[[], Awaitable[object]] | None = None,
 ) -> web.Application:
     session_ttl_seconds = 12 * 60 * 60
     sessions: dict[str, tuple[float, str]] = {}
@@ -160,6 +176,8 @@ def create_admin_app(
     action_locks: dict[int, asyncio.Lock] = {}
     overview_lock = asyncio.Lock()
     overview_cache: tuple[float, dict[str, object]] | None = None
+    preview_lock = asyncio.Lock()
+    setup_lock = asyncio.Lock()
 
     def add_security_headers(response: web.StreamResponse) -> None:
         response.headers["Cache-Control"] = "no-store"
@@ -473,6 +491,57 @@ def create_admin_app(
             overview_cache = None
         return web.json_response(result)
 
+    async def tools_page(request: web.Request) -> web.Response:
+        return web.Response(
+            text=OPERATOR_HTML.replace("__CSRF__", request[CSRF_KEY]),
+            content_type="text/html",
+        )
+
+    async def operations_health(request: web.Request) -> web.Response:
+        try:
+            offset, limit = page_args(request.query)
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid_pagination"}, status=400)
+        return web.json_response(await health_payload(database, supervisor, settings, gateway, offset, limit))
+
+    async def operations_setup(request: web.Request) -> web.Response:
+        try:
+            offset, limit = page_args(request.query)
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid_pagination"}, status=400)
+        if setup_lock.locked():
+            return web.json_response({"ok": False, "error": "setup_busy"}, status=409)
+        async with setup_lock:
+            result = await setup_payload(
+                database, gateway, account_login, settings, bot_probe, offset, limit,
+                force=request.method == "POST",
+            )
+        return web.json_response(result)
+
+    async def operations_preview(request: web.Request) -> web.Response:
+        if preview_lock.locked():
+            return web.json_response({"ok": False, "error": "preview_busy"}, status=409)
+        async with preview_lock:
+            try:
+                body = await request.json()
+                result = await preview_payload(database, gateway, body)
+            except PreviewNotFound as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=404)
+            except (InvalidRule, CustomEmojiInvariantError) as exc:
+                return web.json_response({"ok": False, "error": "invalid_rule_or_entity", "detail": str(exc)}, status=400)
+            except (ValueError, TypeError, UnicodeError):
+                return web.json_response({"ok": False, "error": "invalid_preview_input"}, status=400)
+            except TimeoutError:
+                return web.json_response({"ok": False, "error": "source_read_timeout"}, status=504)
+            except Exception:
+                return web.json_response({"ok": False, "error": "preview_failed"}, status=500)
+        return web.json_response(result)
+
+    app.router.add_get("/admin/tools", tools_page)
+    app.router.add_get("/admin/api/operations/health", operations_health)
+    app.router.add_get("/admin/api/operations/setup", operations_setup)
+    app.router.add_post("/admin/api/operations/setup/refresh", operations_setup)
+    app.router.add_post("/admin/api/operations/preview", operations_preview)
     app.router.add_get("/admin/health", health)
     app.router.add_get("/admin/login", login_page)
     app.router.add_post("/admin/login", login_submit)
@@ -664,7 +733,7 @@ _ACCOUNTS_HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Telegram 账号与任务轮询</title><style>
 :root{color-scheme:dark;--bg:#090d14;--panel:#121a27;--line:#2b3749;--ink:#edf2fa;--muted:#93a0b4;--accent:#ff7657;--ok:#58d6af;--bad:#ff8ca1;--warn:#f3bd63}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:"Microsoft YaHei",sans-serif}.shell{display:grid;grid-template-columns:238px minmax(0,1fr);min-height:100vh}.side{background:#0d131d;border-right:1px solid var(--line);padding:26px 18px;position:sticky;top:0;height:100vh}.brand{font-size:20px;font-weight:900}.brand small{display:block;color:var(--accent);font-size:10px;letter-spacing:.18em;margin-bottom:7px}.nav{display:grid;gap:7px;margin-top:30px}.nav a{color:var(--muted);text-decoration:none;padding:11px 12px;border-radius:9px}.nav a:hover,.nav a.active{background:#192334;color:var(--ink)}.side-note{position:absolute;left:18px;right:18px;bottom:24px;border:1px solid var(--line);border-radius:12px;padding:12px;font-size:12px;color:var(--muted)}.wrap{width:100%;max-width:1180px;margin:auto;padding:30px 28px 48px}a{color:var(--accent)}h1{font-size:36px;margin-bottom:8px}.eyebrow{font-size:11px;letter-spacing:.16em;color:var(--accent);text-transform:uppercase}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:24px 0}.stat{border:1px solid var(--line);border-radius:14px;background:linear-gradient(145deg,#172131,var(--panel));padding:16px}.stat span{font-size:11px;color:var(--muted)}.stat b{display:block;font-size:28px;margin-top:7px}.grid{display:grid;grid-template-columns:minmax(300px,.8fr) minmax(420px,1.2fr);gap:18px}.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px}.wide{margin-top:18px}.headrow{display:flex;justify-content:space-between;align-items:center;gap:12px}.controls{display:flex;gap:8px;flex-wrap:wrap}.recommend-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:14px}.recommend{padding:15px;border:1px solid var(--line);border-radius:12px;background:#0d1420}.recommend b{display:block;margin-bottom:7px}.recommend p{margin:5px 0;color:var(--muted);font-size:12px;line-height:1.65}.recommend-note{margin:14px 0 0;padding:12px;border-left:3px solid var(--warn);background:#1b1b1a;color:var(--muted);font-size:12px;line-height:1.7}label{display:block;color:var(--muted);font-size:12px;margin:12px 0 5px}input{width:100%;padding:11px;border-radius:9px;border:1px solid var(--line);background:#0d1420;color:var(--ink)}button{padding:9px 12px;border:0;border-radius:9px;background:var(--accent);font-weight:800;cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}.submit{margin-top:14px}.secondary{background:#243044;color:var(--ink)}.account{padding:14px 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:14px}.account:last-child{border-bottom:0}.account small{line-height:1.75}.right{text-align:right;min-width:82px}.right button{margin-top:7px;font-size:11px}.assignment{padding:16px 0;border-bottom:1px solid var(--line)}.assignment:last-child{border-bottom:0}.route{font-weight:800;margin-bottom:10px}.chips{display:flex;gap:8px;flex-wrap:wrap}.chip{border:1px solid var(--line);padding:7px 9px;border-radius:9px;font-size:12px}.chip.ok{border-color:#2f806a}.chip.bad{border-color:#783848}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.muted{color:var(--muted)}#step2{display:none}@media(max-width:900px){.shell{grid-template-columns:1fr}.side{position:static;height:auto;display:flex;justify-content:space-between;align-items:center;padding:16px 20px}.nav{display:none}.side-note{position:static}.stats{grid-template-columns:repeat(2,1fr)}.recommend-grid{grid-template-columns:1fr}}@media(max-width:760px){.wrap{padding:22px 14px}.grid{grid-template-columns:1fr}.account{align-items:flex-start;flex-direction:column}.right{text-align:left}.headrow{align-items:flex-start;flex-direction:column}}
-</style></head><body><div class="shell"><aside class="side"><div><div class="brand"><small>TELEGRAM RELAY</small>Control Room</div><nav class="nav"><a href="/admin/">运行总览</a><a class="active" href="/admin/accounts">账号与轮询</a><a href="/admin/#tasks">搬运任务</a><a href="/admin/#audits">核对记录</a><a href="/admin/#events">系统事件</a></nav></div><div class="side-note">自动分配引擎<br><b class="ok">权限感知 · 已启用</b></div></aside><main class="wrap"><div class="eyebrow">Account orchestration</div><h1>账号与任务轮询</h1><p class="muted">账号加入来源和目标频道后，系统按任务检测权限并自动建立独立账号组。普通帖子在任务组内轮询；自定义表情只选择组内 Premium 账号。</p><section class="stats"><article class="stat"><span>已添加账号</span><b id="statsAccounts">—</b></article><article class="stat"><span>Premium 账号</span><b id="statsPremium">—</b></article><article class="stat"><span>搬运任务</span><b id="statsTasks">—</b></article><article class="stat"><span>可用分配关系</span><b id="statsEligible">—</b></article></section><section class="card"><div class="headrow"><div><h2>部署推荐</h2><p class="muted">按任务数、媒体量和自定义表情需求选择，先小规格上线，再根据 CPU、内存和 FloodWait 扩容账号或服务器。</p></div></div><div class="recommend-grid"><article class="recommend"><b>轻量 · 1–2 个任务</b><p>账号：2 个（1 主用 + 1 备用）</p><p>服务器：2 核 / 4 GB / 20 GB SSD</p><p>地区：香港、新加坡或日本</p></article><article class="recommend"><b>标准 · 3–10 个任务</b><p>账号：3–5 个，至少 2 个 Premium</p><p>服务器：4 核 / 8 GB / 40 GB SSD</p><p>地区：选择到 Telegram 延迟低且网络稳定的区域</p></article><article class="recommend"><b>高负载 · 10 个以上任务</b><p>账号：6 个以上，按实际限流继续增加</p><p>服务器：8 核 / 16 GB / 80 GB SSD</p><p>地区：优先稳定线路；媒体多时提高带宽和磁盘</p></article></div><p class="recommend-note"><b>账号要求：</b>参与某个任务轮询的账号都必须加入该任务的来源频道和目标频道，并具备目标发帖/媒体权限；搬运自定义表情的候选账号需要 Premium。账号手机号地区不必与服务器地区一致，但应避免频繁切换登录国家或 IP。</p></section><div class="grid wide"><section class="card"><h2>添加账号</h2><div id="step1"><label>账号名称</label><input id="label" maxlength="80" placeholder="例如：会员账号 1"><label>API ID</label><input id="apiId" inputmode="numeric"><label>API Hash</label><input id="apiHash" type="password" maxlength="32"><label>手机号（含国家区号）</label><input id="phone" placeholder="+8613800000000"><label>Premium 到期日（Telegram API 不提供，选填）</label><input id="premiumExpiry" type="date"><button class="submit" onclick="sendCode()">发送验证码</button></div><div id="step2"><label>Telegram 验证码</label><input id="code" inputmode="numeric" autocomplete="one-time-code"><label>两步验证密码（没有可留空）</label><input id="password" type="password" maxlength="256"><button class="submit" onclick="completeLogin()">完成登录</button></div><p id="message" class="muted"></p></section><section class="card"><div class="headrow"><h2>账号状态</h2><button id="rotation" class="secondary" onclick="toggleRotation()">读取中…</button></div><div id="accounts">正在读取…</div></section></div><section class="card wide"><div class="headrow"><div><h2>任务自动分配</h2><p class="muted">合格条件：能读取来源频道，同时能向目标频道发送消息和媒体。</p></div><div class="controls"><button class="secondary" onclick="refreshAssignments()">重新检测权限</button></div></div><div id="assignments">正在检测…</div></section></main></div><script>
+</style></head><body><div class="shell"><aside class="side"><div><div class="brand"><small>TELEGRAM RELAY</small>Control Room</div><nav class="nav"><a href="/admin/">运行总览</a><a class="active" href="/admin/accounts">账号与轮询</a><a href="/admin/tools">配置与健康中心</a><a href="/admin/#tasks">搬运任务</a><a href="/admin/#audits">核对记录</a><a href="/admin/#events">系统事件</a></nav></div><div class="side-note">自动分配引擎<br><b class="ok">权限感知 · 已启用</b></div></aside><main class="wrap"><div class="eyebrow">Account orchestration</div><h1>账号与任务轮询</h1><p class="muted">账号加入来源和目标频道后，系统按任务检测权限并自动建立独立账号组。普通帖子在任务组内轮询；自定义表情只选择组内 Premium 账号。</p><section class="stats"><article class="stat"><span>已添加账号</span><b id="statsAccounts">—</b></article><article class="stat"><span>Premium 账号</span><b id="statsPremium">—</b></article><article class="stat"><span>搬运任务</span><b id="statsTasks">—</b></article><article class="stat"><span>可用分配关系</span><b id="statsEligible">—</b></article></section><section class="card"><div class="headrow"><div><h2>部署推荐</h2><p class="muted">按任务数、媒体量和自定义表情需求选择，先小规格上线，再根据 CPU、内存和 FloodWait 扩容账号或服务器。</p></div></div><div class="recommend-grid"><article class="recommend"><b>轻量 · 1–2 个任务</b><p>账号：2 个（1 主用 + 1 备用）</p><p>服务器：2 核 / 4 GB / 20 GB SSD</p><p>地区：香港、新加坡或日本</p></article><article class="recommend"><b>标准 · 3–10 个任务</b><p>账号：3–5 个，至少 2 个 Premium</p><p>服务器：4 核 / 8 GB / 40 GB SSD</p><p>地区：选择到 Telegram 延迟低且网络稳定的区域</p></article><article class="recommend"><b>高负载 · 10 个以上任务</b><p>账号：6 个以上，按实际限流继续增加</p><p>服务器：8 核 / 16 GB / 80 GB SSD</p><p>地区：优先稳定线路；媒体多时提高带宽和磁盘</p></article></div><p class="recommend-note"><b>账号要求：</b>参与某个任务轮询的账号都必须加入该任务的来源频道和目标频道，并具备目标发帖/媒体权限；搬运自定义表情的候选账号需要 Premium。账号手机号地区不必与服务器地区一致，但应避免频繁切换登录国家或 IP。</p></section><div class="grid wide"><section class="card"><h2>添加账号</h2><div id="step1"><label>账号名称</label><input id="label" maxlength="80" placeholder="例如：会员账号 1"><label>API ID</label><input id="apiId" inputmode="numeric"><label>API Hash</label><input id="apiHash" type="password" maxlength="32"><label>手机号（含国家区号）</label><input id="phone" placeholder="+8613800000000"><label>Premium 到期日（Telegram API 不提供，选填）</label><input id="premiumExpiry" type="date"><button class="submit" onclick="sendCode()">发送验证码</button></div><div id="step2"><label>Telegram 验证码</label><input id="code" inputmode="numeric" autocomplete="one-time-code"><label>两步验证密码（没有可留空）</label><input id="password" type="password" maxlength="256"><button class="submit" onclick="completeLogin()">完成登录</button></div><p id="message" class="muted"></p></section><section class="card"><div class="headrow"><h2>账号状态</h2><button id="rotation" class="secondary" onclick="toggleRotation()">读取中…</button></div><div id="accounts">正在读取…</div></section></div><section class="card wide"><div class="headrow"><div><h2>任务自动分配</h2><p class="muted">合格条件：能读取来源频道，同时能向目标频道发送消息和媒体。</p></div><div class="controls"><button class="secondary" onclick="refreshAssignments()">重新检测权限</button></div></div><div id="assignments">正在检测…</div></section></main></div><script>
 const csrf='__CSRF__';let loginId='',rotationEnabled=true;const $=id=>document.getElementById(id);const esc=s=>String(s??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
 async function api(url,body={}){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Relay-CSRF':csrf},body:JSON.stringify(body)});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||`HTTP ${r.status}`);return d}
 const limit=v=>v===true?'受限':v===false?'正常':'未知';const status={online:'在线',restricted:'受限',frozen:'冻结',offline:'离线',disabled:'已停用',invalid_session:'登录失效',error:'检测失败'};const reason={source_unreadable:'来源不可读',target_messages_forbidden:'目标禁止发消息',target_media_forbidden:'目标禁止发媒体'};
@@ -694,7 +763,7 @@ _DASHBOARD_HTML = """<!doctype html>
 :root{color-scheme:dark;--bg:#090d14;--panel:#111824;--panel2:#151e2c;--line:#263142;--ink:#e8edf6;--muted:#8d99ad;--accent:#ff7657;--mint:#58d6af;--amber:#f3bd63;--red:#ff6b78}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:Inter,"PingFang SC","Microsoft YaHei",sans-serif}.shell{display:grid;grid-template-columns:240px 1fr;min-height:100vh}.side{border-right:1px solid var(--line);padding:26px 20px;position:sticky;top:0;height:100vh;background:#0c111a}.brand{font-weight:900;font-size:20px}.brand small{display:block;color:var(--accent);font-size:10px;letter-spacing:.17em;margin-bottom:8px}.nav{margin-top:34px;display:grid;gap:8px}.nav a{padding:11px 12px;border-radius:10px;color:var(--muted);text-decoration:none}.nav a:hover,.nav a.active{background:var(--panel2);color:var(--ink)}.logout{position:absolute;left:20px;right:20px;bottom:24px}.ghost{border:1px solid var(--line);background:transparent;color:var(--muted);padding:10px 12px;border-radius:10px;cursor:pointer;width:100%}.main{padding:30px clamp(20px,4vw,56px);min-width:0}.head{display:flex;justify-content:space-between;gap:18px;align-items:end}.eyebrow{color:var(--accent);font-size:11px;letter-spacing:.16em;text-transform:uppercase}.head h1{font-size:clamp(28px,4vw,46px);line-height:1;margin:10px 0 0}.sync{color:var(--muted);font-size:12px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:30px 0}.metric{padding:18px;border:1px solid var(--line);border-radius:16px;background:linear-gradient(145deg,var(--panel2),var(--panel))}.metric span{font-size:12px;color:var(--muted)}.metric strong{display:block;font-size:30px;margin-top:8px}.section{margin-top:34px}.section-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:14px}.section h2{font-size:18px;margin:0}.tools{display:flex;gap:8px}.search{border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:10px 12px;border-radius:10px;min-width:230px}.task-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.task{border:1px solid var(--line);background:var(--panel);border-radius:16px;padding:18px}.task-top{display:flex;justify-content:space-between;gap:12px}.task h3{font-size:16px;margin:0}.route{color:var(--muted);font-size:13px;margin:6px 0 14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.badge{font-size:11px;padding:5px 8px;border-radius:999px;background:#233043;color:var(--muted);height:max-content}.badge.ok{background:#173b32;color:var(--mint)}.badge.bad{background:#451f29;color:#ff9caa}.progress{height:6px;background:#202b3b;border-radius:99px;overflow:hidden}.progress i{display:block;height:100%;background:var(--accent)}.facts{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0}.fact span{display:block;font-size:10px;color:var(--muted)}.fact b{font-size:14px}.actions{display:flex;flex-wrap:wrap;gap:8px}.actions button{border:1px solid var(--line);background:var(--panel2);color:var(--ink);border-radius:9px;padding:8px 10px;cursor:pointer}.actions button:hover{border-color:var(--accent)}.actions .primary{background:var(--accent);color:#1a0d09;border-color:var(--accent);font-weight:800}.list{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:var(--panel)}.row{display:grid;grid-template-columns:90px 90px 1fr 150px;gap:12px;padding:13px 16px;border-bottom:1px solid var(--line);font-size:13px}.row:last-child{border-bottom:0}.muted{color:var(--muted)}.empty{padding:34px;text-align:center;color:var(--muted)}.toast{position:fixed;right:24px;bottom:24px;max-width:360px;padding:13px 16px;border-radius:12px;background:#202c3d;border:1px solid var(--line);box-shadow:0 20px 50px #0008;display:none}.toast.show{display:block}.toast.bad{border-color:var(--red)}
 @media(max-width:950px){.shell{grid-template-columns:1fr}.side{height:auto;position:static;border-right:0;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:16px 20px}.nav{display:none}.logout{position:static}.logout .ghost{width:auto}.cards{grid-template-columns:repeat(2,1fr)}.task-grid{grid-template-columns:1fr}}@media(max-width:560px){.main{padding:22px 14px}.head{align-items:start;flex-direction:column}.cards{grid-template-columns:1fr 1fr}.metric strong{font-size:24px}.facts{grid-template-columns:1fr 1fr}.search{min-width:0;width:100%}.section-head{align-items:stretch;flex-direction:column}.row{grid-template-columns:60px 72px 1fr}.row .time{display:none}}
-</style></head><body><div class="shell"><aside class="side"><div class="brand"><small>TELEGRAM RELAY</small>Control Room</div><nav class="nav"><a class="active" href="#overview">运行总览</a><a href="/admin/accounts">账号中心</a><a href="#tasks">搬运任务</a><a href="#audits">核对记录</a><a href="#events">最近事件</a></nav><form class="logout" method="post" action="/admin/logout"><input type="hidden" name="csrf" value="__CSRF__"><button class="ghost" type="submit">退出后台</button></form></aside><main class="main"><header class="head" id="overview"><div><div class="eyebrow">Operations dashboard</div><h1>搬运系统总览</h1></div><div class="sync" id="sync">正在读取…</div></header><section class="cards"><article class="metric"><span>任务总数</span><strong id="mTasks">—</strong></article><article class="metric"><span>活跃任务</span><strong id="mActive">—</strong></article><article class="metric"><span>成功批次</span><strong id="mSuccess">—</strong></article><article class="metric"><span>异常批次</span><strong id="mFailed">—</strong></article><article class="metric"><span>搬运账号会员</span><strong id="mPremium">—</strong></article></section><section class="section" id="tasks"><div class="section-head"><h2>搬运任务</h2><div class="tools"><input class="search" id="search" placeholder="搜索来源、目标或任务 ID"><button class="ghost" id="refresh">立即刷新</button></div></div><div class="task-grid" id="taskGrid"></div></section><section class="section" id="audits"><div class="section-head"><h2>最近核对</h2></div><div class="list" id="auditList"></div></section><section class="section" id="events"><div class="section-head"><h2>最近事件</h2></div><div class="list" id="eventList"></div></section></main></div><div class="toast" id="toast"></div><script>
+</style></head><body><div class="shell"><aside class="side"><div class="brand"><small>TELEGRAM RELAY</small>Control Room</div><nav class="nav"><a class="active" href="#overview">运行总览</a><a href="/admin/accounts">账号中心</a><a href="/admin/tools">配置与健康中心</a><a href="#tasks">搬运任务</a><a href="#audits">核对记录</a><a href="#events">最近事件</a></nav><form class="logout" method="post" action="/admin/logout"><input type="hidden" name="csrf" value="__CSRF__"><button class="ghost" type="submit">退出后台</button></form></aside><main class="main"><header class="head" id="overview"><div><div class="eyebrow">Operations dashboard</div><h1>搬运系统总览</h1></div><div class="sync" id="sync">正在读取…</div></header><section class="cards"><article class="metric"><span>任务总数</span><strong id="mTasks">—</strong></article><article class="metric"><span>活跃任务</span><strong id="mActive">—</strong></article><article class="metric"><span>成功批次</span><strong id="mSuccess">—</strong></article><article class="metric"><span>异常批次</span><strong id="mFailed">—</strong></article><article class="metric"><span>搬运账号会员</span><strong id="mPremium">—</strong></article></section><section class="section" id="tasks"><div class="section-head"><h2>搬运任务</h2><div class="tools"><input class="search" id="search" placeholder="搜索来源、目标或任务 ID"><button class="ghost" id="refresh">立即刷新</button></div></div><div class="task-grid" id="taskGrid"></div></section><section class="section" id="audits"><div class="section-head"><h2>最近核对</h2></div><div class="list" id="auditList"></div></section><section class="section" id="events"><div class="section-head"><h2>最近事件</h2></div><div class="list" id="eventList"></div></section></main></div><div class="toast" id="toast"></div><script>
 const csrf='__CSRF__';let snapshot=null;const $=id=>document.getElementById(id);const esc=s=>String(s??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));const fmt=t=>t?new Date(t).toLocaleString('zh-CN',{hour12:false}):'—';
 function toast(message,bad=false){const el=$('toast');el.textContent=message;el.className='toast show'+(bad?' bad':'');setTimeout(()=>el.className='toast',3200)}
 function badge(status,paused,label){const bad=['error','failed','ambiguous','unsupported'].includes(status);const ok=['running','completed'].includes(status)&&!paused;return `<span class="badge ${bad?'bad':ok?'ok':''}">${paused?'已暂停':esc(label||status)}</span>`}

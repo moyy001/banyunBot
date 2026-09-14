@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -14,15 +14,19 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from relay.admin_web import create_admin_app
 from relay.bot_ui import NOTIFICATION_PRESETS
+from relay.config import Settings
 from relay.domain import (
     AuditStatus,
     BatchPhase,
     BatchStatus,
     RelayMode,
+    RuleKind,
+    SourceMessage,
     TaskPhase,
     TaskStatus,
+    TextEntity,
 )
-from relay.models import AuditLog, Base, RelayBatch, RelayTask
+from relay.models import AuditLog, Base, RelayBatch, RelayTask, TextRule
 
 TOKEN = "0123456789abcdef0123456789abcdef"
 
@@ -196,13 +200,22 @@ async def client_for(
     database: LocalDatabase,
     reconciler: object | None = None,
     account_login: object | None = None,
+    gateway: object | None = None,
+    settings: Settings | None = None,
+    bot_probe=None,
+    loaded_ids: tuple[int, ...] = (),
 ) -> TestClient:
+    supervisor = FakeSupervisor(database)
+    supervisor.runtimes = dict.fromkeys(loaded_ids)
     app = create_admin_app(
         database,  # type: ignore[arg-type]
-        FakeSupervisor(database),  # type: ignore[arg-type]
+        supervisor,  # type: ignore[arg-type]
         reconciler or FakeReconciler(),  # type: ignore[arg-type]
         account_login=account_login,  # type: ignore[arg-type]
+        gateway=gateway,  # type: ignore[arg-type]
         token=TOKEN,
+        settings=settings,
+        bot_probe=bot_probe,
     )
     client = TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True))
     await client.start_server()
@@ -238,6 +251,81 @@ async def test_admin_login_rotates_server_side_session(database) -> None:
         assert first != second
         assert len(first) >= 32 and len(second) >= 32
     finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    "failure,status,error",
+    [
+        (TimeoutError("SECRET_SESSION"), 504, "source_read_timeout"),
+        (RuntimeError("SECRET_TOKEN"), 500, "preview_failed"),
+        (KeyError("SECRET_HASH"), 500, "preview_failed"),
+    ],
+)
+async def test_preview_remote_failure_redacted(database, failure, status, error):
+    class BrokenGateway(PreviewGateway):
+        async def fetch_messages(self, chat_id, ids):
+            raise failure
+
+    task = await create_task(database)
+    client = await client_for(database, gateway=BrokenGateway())
+    try:
+        await login(client)
+        csrf = await csrf_token(client)
+        response = await client.post(
+            "/admin/api/operations/preview",
+            json={"task_id": task.id, "input_mode": "source", "message_id": 7},
+            headers={"X-Relay-CSRF": csrf},
+        )
+        assert response.status == status
+        assert await response.json() == {"ok": False, "error": error}
+    finally:
+        await client.close()
+
+
+async def test_preview_concurrency_and_lock_release(database):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowGateway(PreviewGateway):
+        async def fetch_messages(self, chat_id, ids):
+            entered.set()
+            await release.wait()
+            return await super().fetch_messages(chat_id, ids)
+
+    task = await create_task(database)
+    client = await client_for(database, gateway=SlowGateway())
+    first = None
+    try:
+        await login(client)
+        csrf = await csrf_token(client)
+        headers = {"X-Relay-CSRF": csrf}
+        first = asyncio.create_task(
+            client.post(
+                "/admin/api/operations/preview",
+                json={"task_id": task.id, "input_mode": "source", "message_id": 7},
+                headers=headers,
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        second = await client.post(
+            "/admin/api/operations/preview",
+            json={"task_id": task.id, "text": "test"},
+            headers=headers,
+        )
+        assert second.status == 409
+        assert await second.json() == {"ok": False, "error": "preview_busy"}
+        release.set()
+        assert (await first).status == 200
+        third = await client.post(
+            "/admin/api/operations/preview",
+            json={"task_id": task.id, "text": "test"},
+            headers=headers,
+        )
+        assert third.status == 200
+    finally:
+        release.set()
+        if first is not None:
+            await first
         await client.close()
 
 
@@ -458,3 +546,274 @@ def test_notification_presets_have_complete_distinct_profiles() -> None:
     assert not NOTIFICATION_PRESETS["essential"]["notify_live_delivered"]
     assert NOTIFICATION_PRESETS["standard"]["notify_live_delivered"]
     assert all(NOTIFICATION_PRESETS["all"].values())
+
+
+class PreviewGateway:
+    def __init__(self, *, readable: bool = True) -> None:
+        self.readable = readable
+        self.requests: list[tuple[int, list[int]]] = []
+
+    async def inspect_chat_access(self, chat_id: int):
+        return SimpleNamespace(readable=self.readable)
+
+    async def fetch_messages(self, chat_id: int, ids: list[int]):
+        self.requests.append((chat_id, ids))
+        return [
+            SourceMessage(
+                chat_id,
+                ids[0],
+                datetime.now(UTC),
+                "Buy 😀 hello",
+                entities=[
+                    TextEntity(
+                        "MessageEntityCustomEmoji", 4, 2, {"document_id": 987654321012345678}
+                    )
+                ],
+            )
+        ]
+
+
+@pytest.mark.asyncio
+async def test_operator_page_and_apis_require_authentication(database) -> None:
+    client = await client_for(database)
+    try:
+        page = await client.get("/admin/tools", allow_redirects=False)
+        assert page.status == 302
+        health = await client.get("/admin/api/operations/health")
+        assert health.status == 401
+        await login(client)
+        page = await client.get("/admin/tools")
+        body = await page.text()
+        assert page.status == 200
+        assert all(label in body for label in ("配置检查向导", "运行健康中心", "文字替换预览"))
+        assert TOKEN not in body
+        assert 'role="tabpanel"' in body
+        rejected = await client.post("/admin/api/operations/preview", json={"task_id": 1})
+        assert rejected.status == 403
+        rejected = await client.post("/admin/api/operations/setup/refresh", json={})
+        assert rejected.status == 403
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_health_counts_scheduled_head_and_pagination(database) -> None:
+    task = await create_task(database)
+    now = datetime.now(UTC)
+    async with database.session() as session:
+        session.add_all(
+            [
+                RelayBatch(
+                    task_id=task.id,
+                    source_chat_id=-1001,
+                    batch_key=f"message:{i}",
+                    source_first_message_id=i,
+                    source_last_message_id=i,
+                    source_time=now,
+                    member_message_ids=[i],
+                    payload=[],
+                    phase=BatchPhase.LIVE,
+                    status=BatchStatus.QUEUED,
+                    due_at=now + timedelta(seconds=seconds),
+                    operation_key=f"health:{i}",
+                )
+                for i, seconds in ((2, 86400), (3, 5))
+            ]
+        )
+    client = await client_for(database, loaded_ids=(task.id,))
+    try:
+        await login(client)
+        response = await client.get("/admin/api/operations/health?limit=1")
+        data = await response.json()
+        assert response.status == 200
+        assert data["summary"] == {"pending": 2, "blocked": 0, "successful": 1}
+        assert data["tasks"][0]["state"] == "scheduled"
+        assert data["tasks"][0]["wait_seconds"] > 86000
+        assert data["has_more"] is False
+        for query in ("limit=0", "offset=-1", "limit=51", "limit=bad"):
+            assert (await client.get("/admin/api/operations/health?" + query)).status == 400
+        empty = await client.get("/admin/api/operations/health?offset=1")
+        assert (await empty.json())["tasks"] == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_checks_reader_separately_and_redacts_credentials(database, tmp_path) -> None:
+    task = await create_task(database)
+    account_login = FakeAccountLogin()
+
+    async def public_accounts():
+        return [
+            {
+                "id": "42",
+                "label": "reader",
+                "reader": True,
+                "connected": True,
+                "premium": True,
+                "api_hash": "SECRET_HASH",
+                "string_session": "SECRET_SESSION",
+            }
+        ]
+
+    async def assignment(*args, **kwargs):
+        return SimpleNamespace(accounts=[{"eligible": True, "premium": True}], checked_at="now")
+
+    async def bot_probe():
+        return SimpleNamespace(token="SECRET_TOKEN")
+
+    account_login.pool.public_accounts = public_accounts
+    account_login.pool.route_assignment = assignment
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="SECRET_TOKEN",
+        database_url="sqlite://",
+        ADMIN_USER_IDS="123",
+        temp_dir=tmp_path,
+    )
+    client = await client_for(
+        database,
+        account_login=account_login,
+        gateway=PreviewGateway(readable=False),
+        settings=settings,
+        bot_probe=bot_probe,
+    )
+    try:
+        await login(client)
+        response = await client.get("/admin/api/operations/setup")
+        data = await response.json()
+        assert response.status == 200
+        assert data["tasks"][0]["id"] == task.id
+        assert data["tasks"][0]["status"] == "failed"
+        assert data["tasks"][0]["premium_accounts"] == 1
+        assert all(
+            secret not in str(data) for secret in ("SECRET_HASH", "SECRET_SESSION", "SECRET_TOKEN")
+        )
+        assert next(c for c in data["checks"] if c["key"] == "bot")["status"] == "passed"
+        assert next(c for c in data["checks"] if c["key"] == "admins")["status"] == "passed"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_preview_preserves_custom_emoji_and_has_no_writes(database) -> None:
+    task = await create_task(database)
+    async with database.session() as session:
+        session.add(
+            TextRule(
+                task_id=task.id,
+                kind=RuleKind.PLAIN,
+                pattern="Buy",
+                replacement="欢迎购买",
+                priority=0,
+            )
+        )
+    gateway = PreviewGateway()
+    client = await client_for(database, gateway=gateway)
+    try:
+        await login(client)
+        csrf = await csrf_token(client)
+        response = await client.post(
+            "/admin/api/operations/preview",
+            json={
+                "task_id": task.id,
+                "input_mode": "source",
+                "message_id": 7,
+                "source_chat_id": -99999,
+            },
+            headers={"X-Relay-CSRF": csrf},
+        )
+        data = await response.json()
+        assert response.status == 200
+        assert data["result"] == "欢迎购买 😀 hello"
+        assert data["result_entities"][0]["offset"] == 5
+        assert data["result_entities"][0]["document_id"] == "987654321012345678"
+        assert data["custom_emoji_preserved"] is True
+        assert data["side_effects"] is False
+        assert gateway.requests == [(-1001, [7])]
+        response = await client.post(
+            "/admin/api/operations/preview",
+            json={
+                "task_id": task.id,
+                "input_mode": "source",
+                "message_id": 7,
+                "rules": [{"kind": "plain", "pattern": "😀", "replacement": "删除"}],
+            },
+            headers={"X-Relay-CSRF": csrf},
+        )
+        assert (await response.json())["result"] == "Buy 😀 hello"
+        async with database.session() as session:
+            rules = list(await session.scalars(select(TextRule).where(TextRule.task_id == task.id)))
+            batches = list(
+                await session.scalars(select(RelayBatch).where(RelayBatch.task_id == task.id))
+            )
+            assert len(rules) == 1 and rules[0].replacement == "欢迎购买"
+            assert len(batches) == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"rules": [{"kind": "regex", "pattern": "a*", "replacement": "x"}]},
+        {"rules": [{"kind": "plain", "pattern": "a", "replacement": "x", "ignore_case": "false"}]},
+        {"rules": [{"kind": "plain", "pattern": "a", "replacement": "x", "priority": True}]},
+        {"rules": [{"kind": "bad", "pattern": "a"}]},
+        {"text": "a" * 9000},
+        {
+            "text": "aa",
+            "rules": [
+                {"kind": "plain", "pattern": "a", "replacement": "x" * 4000},
+                {"kind": "plain", "pattern": "x", "replacement": "yy"},
+            ],
+        },
+        {"input_mode": "source", "message_id": True},
+        {"input_mode": "other"},
+    ],
+)
+async def test_preview_rejects_invalid_or_unbounded_input(database, extra) -> None:
+    task = await create_task(database)
+    client = await client_for(database)
+    try:
+        await login(client)
+        csrf = await csrf_token(client)
+        body = {"task_id": task.id, "text": "a", **extra}
+        response = await client.post(
+            "/admin/api/operations/preview", json=body, headers={"X-Relay-CSRF": csrf}
+        )
+        assert response.status == 400
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_preview_manual_draft_and_not_found(database) -> None:
+    task = await create_task(database)
+    client = await client_for(database)
+    try:
+        await login(client)
+        csrf = await csrf_token(client)
+        response = await client.post(
+            "/admin/api/operations/preview",
+            json={
+                "task_id": task.id,
+                "text": "Hello",
+                "rules": [{"kind": "plain", "pattern": "hello", "replacement": "你好"}],
+            },
+            headers={"X-Relay-CSRF": csrf},
+        )
+        data = await response.json()
+        assert response.status == 200
+        assert data["result"] == "你好"
+        assert data["rule_source"] == "candidate"
+        assert data["custom_emoji_count"] == 0
+        response = await client.post(
+            "/admin/api/operations/preview",
+            json={"task_id": 999, "text": "test"},
+            headers={"X-Relay-CSRF": csrf},
+        )
+        assert response.status == 404
+    finally:
+        await client.close()

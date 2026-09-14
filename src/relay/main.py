@@ -113,6 +113,8 @@ async def run() -> None:
         port=settings.admin_web_port,
         token=settings.admin_web_token.get_secret_value(),
         cookie_secure=settings.admin_web_cookie_secure,
+        settings=settings,
+        bot_probe=bot.get_me,
     )
     storage = SqlAlchemyFsmStorage(database)
     dispatcher = Dispatcher(storage=storage)
