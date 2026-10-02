@@ -7,7 +7,7 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 require_project
 
 printf '升级前创建完整备份...\n'
-"$SCRIPT_DIR/backup.sh"
+sh "$SCRIPT_DIR/backup.sh"
 printf '重新构建镜像并滚动更新...\n'
 compose config --quiet
 compose build --pull app
