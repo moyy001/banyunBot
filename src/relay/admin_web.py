@@ -502,7 +502,9 @@ def create_admin_app(
             offset, limit = page_args(request.query)
         except ValueError:
             return web.json_response({"ok": False, "error": "invalid_pagination"}, status=400)
-        return web.json_response(await health_payload(database, supervisor, settings, gateway, offset, limit))
+        return web.json_response(
+            await health_payload(database, supervisor, settings, gateway, offset, limit)
+        )
 
     async def operations_setup(request: web.Request) -> web.Response:
         try:
@@ -513,7 +515,13 @@ def create_admin_app(
             return web.json_response({"ok": False, "error": "setup_busy"}, status=409)
         async with setup_lock:
             result = await setup_payload(
-                database, gateway, account_login, settings, bot_probe, offset, limit,
+                database,
+                gateway,
+                account_login,
+                settings,
+                bot_probe,
+                offset,
+                limit,
                 force=request.method == "POST",
             )
         return web.json_response(result)
@@ -528,9 +536,13 @@ def create_admin_app(
             except PreviewNotFound as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=404)
             except (InvalidRule, CustomEmojiInvariantError) as exc:
-                return web.json_response({"ok": False, "error": "invalid_rule_or_entity", "detail": str(exc)}, status=400)
+                return web.json_response(
+                    {"ok": False, "error": "invalid_rule_or_entity", "detail": str(exc)}, status=400
+                )
             except (ValueError, TypeError, UnicodeError):
-                return web.json_response({"ok": False, "error": "invalid_preview_input"}, status=400)
+                return web.json_response(
+                    {"ok": False, "error": "invalid_preview_input"}, status=400
+                )
             except TimeoutError:
                 return web.json_response({"ok": False, "error": "source_read_timeout"}, status=504)
             except Exception:

@@ -8,7 +8,7 @@ import structlog
 from sqlalchemy import select
 
 from relay.config import Settings
-from relay.contracts import FloodWait, Notifier, TelegramGateway
+from relay.contracts import AmbiguousDeliveryError, FloodWait, Notifier, TelegramGateway
 from relay.db import Database
 from relay.detectors import DetectionPipeline
 from relay.domain import DetectionHit, MessageBatch
@@ -175,6 +175,13 @@ class BatchProcessor:
                 except DeliveryInvariantError as exc:
                     await self._final_failure(task.id, batch, exc)
                     return None
+                except (AmbiguousDeliveryError, OSError, TimeoutError) as exc:
+                    # Retrying a send without its receipt can duplicate an accepted post.
+                    ambiguous_error = AmbiguousDeliveryError(
+                        f"发送结果不明，禁止自动重发，请先核对目标频道：{type(exc).__name__}"
+                    )
+                    await self._final_failure(task.id, batch, ambiguous_error)
+                    raise ambiguous_error from exc
                 except Exception as exc:
                     if attempt >= self.settings.max_retry_attempts:
                         await self._final_failure(task.id, batch, exc)

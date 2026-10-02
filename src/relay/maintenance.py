@@ -78,7 +78,7 @@ class MaintenanceService:
             )
         purged_snapshots = await asyncio.to_thread(
             self._purge_snapshot_files,
-            [tuple(row) for row in snapshot_rows],
+            [(row.id, row.payload) for row in snapshot_rows],
             self.settings.media_snapshot_dir,
         )
         self.settings.health_file.parent.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,34 @@
-# 0.3.0 发布验证记录
+# 验证记录
+
+## 0.7.2 稳定性修复（2026-10-02，Asia/Shanghai）
+
+本地 Windows / Python 3.12.14 验证：137 个测试通过，1 个 Docker 集成测试按条件跳过；Ruff 检查、格式检查与严格 mypy 均通过。Alembic `base → 0007 → base → 0007` 往返通过；显式保持 Float 字段映射后无模型漂移（同时兼容 SQLAlchemy 2.0 与 2.1）。
+
+新增回归覆盖：
+
+- 网络错误或超时后只执行一次发送，持久队列进入 `ambiguous`，后续批次保持排队；
+- 图片检测读取本地媒体快照，不再调用 Telegram 下载；缺文件明确抛出异常；
+- 完整卷恢复删除过期文件，保留其他目录；越界路径、符号链接、硬链接和缺失卷归档被拒绝；
+- CI 中额外启动独立 Docker Compose 项目、PostgreSQL 与真实数据卷，检查生产数据库迁移、完整备份恢复、媒体/账号/模板内容一致性及损坏备份拒绝。使用休眠测试应用，不连接 Telegram。
+
+本地复核命令：
+
+```bash
+python -m ruff check .
+python -m ruff format --check .
+python -m mypy src/relay
+python -m pytest -q
+```
+
+具备 Docker 和 POSIX shell 的 Linux 环境可执行：
+
+```bash
+RELAY_DOCKER_TEST=1 python -m pytest -q tests/test_backup_integration.py
+```
+
+Docker/PostgreSQL 集成结果以对应提交的 GitHub Actions 记录为准。本地没有执行 Docker，也没有连接真实账号；频道权限、真实 FloodWait、Premium 表情显示与重启缺口补齐仍需使用专用来源/目标频道现场验收。
+
+## 0.3.0 发布验证记录（历史）
 
 验证日期：2026-08-30（Asia/Shanghai）  
 验证对象：`telegram-channel-relay 0.3.0`

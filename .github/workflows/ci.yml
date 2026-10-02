@@ -36,3 +36,7 @@ jobs:
           python -m alembic check
           python -m alembic downgrade base
           python -m alembic upgrade head
+      - name: Full backup and restore with PostgreSQL and Docker volumes
+        env:
+          RELAY_DOCKER_TEST: "1"
+        run: python -m pytest -q tests/test_backup_integration.py

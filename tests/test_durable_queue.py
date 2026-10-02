@@ -376,3 +376,46 @@ async def test_album_target_count_mismatch_fails_whole_durable_batch(database) -
     assert result is None
     assert gateway.seen == [[1, 2]]
     assert notifier.failures and "DeliveryInvariantError" in notifier.failures[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError("receipt lost"), TimeoutError("receipt lost")])
+async def test_lost_receipt_blocks_durable_queue_without_a_second_send(database, error) -> None:
+    class Gateway:
+        calls = 0
+
+        async def send_batch(self, _target, _batch):
+            self.calls += 1
+            raise error
+
+    task = await add_task(database)
+    async with database.session() as session:
+        repository = BatchQueueRepository(session)
+        first = await repository.enqueue(
+            MessageBatch(task.id, task.source_chat_id, [source(1)]), BatchPhase.BACKFILL
+        )
+        first_id = first.id
+        second = await repository.enqueue(
+            MessageBatch(task.id, task.source_chat_id, [source(2)]), BatchPhase.BACKFILL
+        )
+        second_id = second.id
+    gateway = Gateway()
+    processor = BatchProcessor(
+        database,
+        gateway,  # type: ignore[arg-type]
+        RecordingNotifier(),  # type: ignore[arg-type]
+        DetectionPipeline([]),
+        SimpleNamespace(max_retry_attempts=5, retry_max_seconds=1, retry_base_seconds=0.1),
+    )
+    scheduler = PersistentTaskScheduler(database, processor)
+    from relay.scheduler import SchedulerResult
+
+    assert await scheduler.run_once(task.id, [], {}) is SchedulerResult.BLOCKED
+    assert await scheduler.run_once(task.id, [], {}) is SchedulerResult.BLOCKED
+    assert gateway.calls == 1
+    async with database.session() as session:
+        first = await session.get(RelayBatch, first_id)
+        second = await session.get(RelayBatch, second_id)
+        assert first.status is BatchStatus.AMBIGUOUS
+        assert first.error_code == "AMBIGUOUS_SEND"
+        assert second.status is BatchStatus.QUEUED

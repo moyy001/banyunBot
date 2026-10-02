@@ -9,6 +9,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     Enum,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -46,7 +47,8 @@ def enum_values(enum_class: type) -> Enum:
 
 
 class Base(DeclarativeBase):
-    pass
+    # Keep the schema aligned with existing Float migrations across SQLAlchemy versions.
+    type_annotation_map = {float: Float}
 
 
 class TimestampMixin:

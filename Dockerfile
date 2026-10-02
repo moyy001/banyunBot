@@ -19,7 +19,7 @@ RUN pip install --no-cache-dir pip==26.2.1 setuptools==84.0.0 wheel==0.48.0 \
     && pip install --no-build-isolation --no-deps .
 
 RUN useradd --create-home --uid 10001 relay \
-    && mkdir -p /data/backups /data/logo-templates /data/relay-snapshots /tmp/telegram-relay \
+    && mkdir -p /data/accounts /data/backups /data/logo-templates /data/relay-snapshots /tmp/telegram-relay \
     && chown -R relay:relay /app /data /tmp/telegram-relay
 
 USER relay
