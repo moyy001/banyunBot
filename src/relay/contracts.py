@@ -73,6 +73,10 @@ class FloodWait(Exception):
         self.seconds = seconds
 
 
+class AmbiguousDeliveryError(RuntimeError):
+    """Telegram may have accepted a send whose response was not received."""
+
+
 class Detector(Protocol):
     name: str
 

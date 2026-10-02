@@ -35,12 +35,8 @@ def upgrade() -> None:
         "notification_settings",
         sa.Column("history_digest_every", sa.Integer(), server_default="20", nullable=False),
     )
-    op.add_column(
-        "relay_batches", sa.Column("notified_discovered_at", sa.DateTime(timezone=True))
-    )
-    op.add_column(
-        "relay_batches", sa.Column("notified_delivered_at", sa.DateTime(timezone=True))
-    )
+    op.add_column("relay_batches", sa.Column("notified_discovered_at", sa.DateTime(timezone=True)))
+    op.add_column("relay_batches", sa.Column("notified_delivered_at", sa.DateTime(timezone=True)))
 
 
 def downgrade() -> None:

@@ -779,96 +779,71 @@ docker compose logs --tail=300 app
 
 ## 8. 备份与恢复
 
-### 8.1 手工备份
+### 8.1 完整备份
 
 ```bash
 sudo bash scripts/backup.sh
-```
-
-默认写入：
-
-```text
-/opt/telegram-channel-relay/backups/
-```
-
-每次生成：
-
-```text
-relay-YYYYMMDDTHHMMSSZ.dump
-relay-YYYYMMDDTHHMMSSZ.dump.sha256
-```
-
-指定目录：
-
-```bash
 sudo bash scripts/backup.sh /mnt/secure-backups/telegram-relay
 ```
 
-### 8.2 定时备份
+默认写入项目的 `backups/`，每次生成一个独立的 `relay-时间戳-进程号.backup/` 目录：
 
-编辑 root crontab：
+- `database.dump`：PostgreSQL 数据库；
+- `volumes.tar`：默认数据卷中的媒体快照、网页登录账号 Session 和 Logo 模板；
+- `config.env`：原环境配置副本；
+- `FORMAT` 与 `SHA256SUMS`：格式版本及文件校验。
+
+请复制整个目录。备份会短暂停止原来正在运行的 app，让数据库和媒体文件对应；完成或失败后恢复其原运行状态。原来停止的 app 不会因为备份被启动。数据库应保持运行。完整备份包含登录凭据，目录与文件按仅所有者可访问创建，存储位置也应受控。
+
+本流程覆盖 Compose 默认的三个应用数据卷；自定义的外部媒体/账号/模板路径需单独备份。数据库本身使用 PostgreSQL 一致性 dump。
+
+### 8.2 定时备份
 
 ```bash
 sudo crontab -e
 ```
 
-每天凌晨 3 点备份：
+例如每天凌晨 3 点执行；计划内短暂停机期间的新帖由重启后的缺口回查补齐：
 
 ```cron
 0 3 * * * cd /opt/telegram-channel-relay && bash scripts/backup.sh /mnt/secure-backups/telegram-relay >> /var/log/telegram-relay-backup.log 2>&1
 ```
 
-定期把备份复制到另一台机器或对象存储。只放在同一块硬盘上不算完整灾备。
+定期把完整目录复制到另一台机器或对象存储，并演练恢复。只放在同一块硬盘上不算完整灾备。
 
-### 8.3 恢复
+### 8.3 恢复完整备份
+
+确保已构建包含 `relay.backup_archive` 的修复版镜像，数据库正在运行，本机 `.env` 已配置：
+
+```bash
+docker compose build app
+sudo bash scripts/restore.sh backups/relay-TIMESTAMP-PID.backup
+```
+
+脚本先校验文件及媒体归档，再要求输入 `RESTORE`。确认后停止 app，保存当前完整状态为回滚点，事务性恢复数据库，替换账号、媒体快照、Logo 模板卷内容，启动 app 并等待健康检查。归档不允许越界路径或链接。
+
+本机 `.env` 不会自动覆盖；备份里的 `config.env` 用于迁移前核对和配置。数据库配置需与目标 PostgreSQL 实例匹配。恢复需要为卷归档暂存和解包预留额外磁盘空间。
+
+恢复过程中失败时，app 保持停止，避免从部分恢复状态发帖。先修正错误或用刚生成的完整回滚备份恢复，再启动应用。
+
+### 8.4 旧数据库备份
 
 ```bash
 sudo bash scripts/restore.sh backups/relay-20260830T030000Z.dump
 ```
 
-脚本会：
-
-1. 校验 SHA-256；
-2. 要求输入 `RESTORE`；
-3. 先备份当前数据库；
-4. 停止 app；
-5. 清理并恢复 PostgreSQL；
-6. 启动 app；
-7. 等待健康检查。
-
-### 8.4 Logo 模板备份
-
-数据库 dump 不含 Docker volume 中的 Logo 图片。额外备份：
-
-```bash
-docker run --rm \
-  -v telegram-channel-relay_relay_templates:/data:ro \
-  -v "$PWD/backups:/backup" \
-  alpine sh -c 'tar czf /backup/logo-templates.tar.gz -C /data .'
-```
-
-实际 volume 前缀可通过下面命令确认：
-
-```bash
-docker volume ls | grep relay_templates
-```
+旧 `.dump` 和对应校验文件仍可恢复数据库，但不包含媒体快照、账号 Session 和 Logo 模板；这些文件需另行恢复。新的完整备份已经包含默认 Logo 模板卷，无需额外打包。
 
 ---
 
 ## 9. 迁移到新服务器
 
-1. 在旧服务器执行数据库备份；
-2. 备份 Logo 模板 volume；
-3. 安全复制 `.env`；
-4. 停止旧服务器 app，确保同一 Session 单活；
-5. 在新服务器安装同版本源码；
-6. 放入原 `.env`，权限设为 600；
-7. 启动 db；
-8. 恢复数据库；
-9. 恢复 Logo 模板；
-10. 启动 app；
-11. 执行 doctor；
-12. 用测试来源发消息验证实时链路。
+1. 停止旧服务器 app，并执行完整备份；备份保持 app 停止，确保同一 Session 单活。
+2. 安全复制整个 `.backup` 目录到新服务器。
+3. 安装同版本的修复版源码，将 `config.env` 核对后作为 `.env`，权限设为 600。
+4. 构建 app 镜像并启动 db：`docker compose build app && docker compose up -d db`。
+5. 执行完整恢复，脚本会恢复数据库与三个应用数据卷并启动 app。
+6. 执行 doctor，用专用测试频道验证实时链路、相册和图片检测。
 
 旧服务器 app 停止以前，不要启动新服务器 app。
 

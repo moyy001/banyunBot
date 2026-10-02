@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import structlog
 
+from relay.contracts import AmbiguousDeliveryError
 from relay.db import Database
 from relay.domain import AuditStatus, BatchPhase, BatchStatus, HistoryPacingMode, TaskStatus
 from relay.models import RelayBatch, RelayTask
@@ -92,7 +93,11 @@ class PersistentTaskScheduler:
                 if stored is not None:
                     await BatchQueueRepository(session).mark_failed(
                         stored,
-                        code="AMBIGUOUS_DELIVERY_EXCEPTION",
+                        code=(
+                            "AMBIGUOUS_SEND"
+                            if isinstance(exc, AmbiguousDeliveryError)
+                            else "AMBIGUOUS_DELIVERY_EXCEPTION"
+                        ),
                         detail=f"{type(exc).__name__}: {exc}",
                         ambiguous=True,
                     )

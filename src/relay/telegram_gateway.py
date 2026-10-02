@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -263,6 +264,8 @@ class TelethonGateway:
     async def read_media_bytes(self, message: SourceMessage) -> bytes:
         if message.media is None:
             return b""
+        if message.media.kind == "snapshot":
+            return await asyncio.to_thread(Path(str(message.media.value)).read_bytes)
         raw: Message = message.media.value
         buffer = BytesIO()
         await self.client.download_media(raw, file=buffer)

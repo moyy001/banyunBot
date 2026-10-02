@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from relay.contracts import FloodWait
+from relay.contracts import AmbiguousDeliveryError, FloodWait
 from relay.detectors import DetectionPipeline
 from relay.domain import ItemStatus, MessageBatch, SourceMessage, TaskStatus, TextEntity
 from relay.models import Base, ProcessingItem, RelayTask
@@ -160,7 +160,7 @@ async def test_floodwait_does_not_consume_retry_budget(database, monkeypatch) ->
 @pytest.mark.asyncio
 async def test_generic_errors_exhaust_and_stay_failed(database, monkeypatch) -> None:
     task = await create_task(database)
-    gateway = FakeGateway([OSError("down"), OSError("still down")])
+    gateway = FakeGateway([ValueError("invalid"), ValueError("still invalid")])
     notifier = FakeNotifier()
 
     async def no_sleep(_seconds):
@@ -183,6 +183,21 @@ async def test_generic_errors_exhaust_and_stay_failed(database, monkeypatch) -> 
         assert item is not None
         assert item.status == ItemStatus.FAILED
         assert item.retry_requested is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError("lost receipt"), TimeoutError("lost receipt")])
+async def test_transport_error_never_retries_an_unconfirmed_send(database, error) -> None:
+    task = await create_task(database)
+    gateway = FakeGateway([error, [901]])
+    notifier = FakeNotifier()
+    processor = BatchProcessor(
+        database, gateway, notifier, DetectionPipeline([]), processor_settings(max_attempts=5)
+    )
+    with pytest.raises(AmbiguousDeliveryError):
+        await processor.deliver(task, MessageBatch(task.id, -1001, [message(1)]), [], {})
+    assert gateway.calls == 1
+    assert notifier.failures
 
 
 @pytest.mark.asyncio

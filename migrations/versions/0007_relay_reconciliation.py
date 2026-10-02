@@ -14,9 +14,7 @@ depends_on = None
 
 
 def upgrade() -> None:
-    audit_status = sa.Enum(
-        "passed", "warning", "failed", name="auditstatus", native_enum=False
-    )
+    audit_status = sa.Enum("passed", "warning", "failed", name="auditstatus", native_enum=False)
     op.add_column("relay_batches", sa.Column("audit_status", audit_status))
     op.add_column("relay_batches", sa.Column("audit_issues", sa.JSON()))
     op.add_column("relay_batches", sa.Column("audited_at", sa.DateTime(timezone=True)))
@@ -54,9 +52,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["task_id"], ["relay_tasks.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
     )
-    op.create_index(
-        "ix_relay_audit_task_created", "relay_audit_runs", ["task_id", "created_at"]
-    )
+    op.create_index("ix_relay_audit_task_created", "relay_audit_runs", ["task_id", "created_at"])
 
 
 def downgrade() -> None:

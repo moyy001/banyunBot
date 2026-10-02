@@ -152,6 +152,8 @@ Windows PowerShell 激活命令为 `.venv\\Scripts\\Activate.ps1`。
 
 源码门禁结果见 [docs/VERIFICATION.md](docs/VERIFICATION.md)，修复记录见 [docs/BUGFIX_REPORT.md](docs/BUGFIX_REPORT.md)。正式上线仍应使用专用测试频道按教程完成一次真实账号验收，以校准相册回查窗口、频道权限及 OCR/Logo 阈值。
 
+稳定性修复：网络错误导致发送回执不明时，批次进入歧义阻塞，禁止自动重发；管理员核对目标频道后再决定重试或跳过。图片检测直接读取持久媒体快照。`scripts/backup.sh` 默认生成完整 `.backup` 目录，包含数据库、媒体快照、账号 Session、Logo 模板与环境配置；备份期间短暂停止并恢复原来运行的应用。恢复完整备份会替换三个数据卷的内容，旧 `.dump` 仍支持数据库恢复。完整备份含账号登录凭据，请按 `.env` 的保密级别保存。
+
 ## 关键运行约束
 
 1. `app` 进程默认只运行 **1 个副本**。持久队列负责重启恢复，进程内任务锁负责单任务调度器互斥。
