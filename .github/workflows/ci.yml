@@ -13,6 +13,21 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build official PureAdmin frontend
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.19.0 --activate
+          cd frontend
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm exec vue-tsc --noEmit --skipLibCheck
+          pnpm test
+          pnpm exec vite build
+          cp LICENSE dist/PUREADMIN-LICENSE
+          mkdir -p ../src/relay/static/app
+          cp -R dist/. ../src/relay/static/app/
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -36,3 +51,8 @@ jobs:
           python -m alembic check
           python -m alembic downgrade base
           python -m alembic upgrade head
+      - name: Full backup and restore with PostgreSQL and Docker volumes
+        env:
+          RELAY_DOCKER_TEST: "1"
+        run: python -m pytest -q tests/test_backup_integration.py
+

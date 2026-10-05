@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from relay.contracts import ChatAccess, ResolvedMessageLink
+from relay.contracts import AmbiguousDeliveryError, ChatAccess, ResolvedMessageLink
 from relay.detectors import DetectionPipeline
 from relay.domain import (
     BatchPhase,
@@ -356,7 +356,7 @@ class RecordingNotifier:
 
 
 @pytest.mark.asyncio
-async def test_album_target_count_mismatch_fails_whole_durable_batch(database) -> None:
+async def test_album_target_count_mismatch_is_ambiguous_for_whole_durable_batch(database) -> None:
     task = await add_task(database)
     gateway = PartialAlbumGateway()
     notifier = RecordingNotifier()
@@ -372,7 +372,74 @@ async def test_album_target_count_mismatch_fails_whole_durable_batch(database) -
         task.source_chat_id,
         [source(1, grouped_id=88), source(2, grouped_id=88)],
     )
-    result = await processor.deliver(task, batch, [], {}, durable_delivery=True)
-    assert result is None
+    with pytest.raises(AmbiguousDeliveryError, match="target member count mismatch"):
+        await processor.deliver(task, batch, [], {}, durable_delivery=True)
     assert gateway.seen == [[1, 2]]
     assert notifier.failures and "DeliveryInvariantError" in notifier.failures[0]
+    assert "received_target_ids=[9001]" in notifier.failures[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError("receipt lost"), TimeoutError("receipt lost")])
+async def test_lost_receipt_blocks_durable_queue_without_a_second_send(database, error) -> None:
+    class Gateway:
+        calls = 0
+
+        async def send_batch(self, _target, _batch):
+            self.calls += 1
+            raise error
+
+    task = await add_task(database)
+    async with database.session() as session:
+        repository = BatchQueueRepository(session)
+        first = await repository.enqueue(
+            MessageBatch(task.id, task.source_chat_id, [source(1)]), BatchPhase.BACKFILL
+        )
+        first_id = first.id
+        second = await repository.enqueue(
+            MessageBatch(task.id, task.source_chat_id, [source(2)]), BatchPhase.BACKFILL
+        )
+        second_id = second.id
+    gateway = Gateway()
+    processor = BatchProcessor(
+        database,
+        gateway,  # type: ignore[arg-type]
+        RecordingNotifier(),  # type: ignore[arg-type]
+        DetectionPipeline([]),
+        SimpleNamespace(max_retry_attempts=5, retry_max_seconds=1, retry_base_seconds=0.1),
+    )
+    scheduler = PersistentTaskScheduler(database, processor)
+    from relay.scheduler import SchedulerResult
+
+    assert await scheduler.run_once(task.id, [], {}) is SchedulerResult.BLOCKED
+    assert await scheduler.run_once(task.id, [], {}) is SchedulerResult.BLOCKED
+    assert gateway.calls == 1
+    async with database.session() as session:
+        first = await session.get(RelayBatch, first_id)
+        second = await session.get(RelayBatch, second_id)
+        assert first.status is BatchStatus.AMBIGUOUS
+        assert first.error_code == "AMBIGUOUS_SEND"
+        assert second.status is BatchStatus.QUEUED
+
+
+@pytest.mark.asyncio
+async def test_paused_task_never_sends_on_a_scheduler_wakeup(database):
+    task = await add_task(database)
+    async with database.session() as session:
+        stored = await session.get(RelayTask, task.id)
+        stored.paused = True
+        row = await BatchQueueRepository(session).enqueue(
+            MessageBatch(task.id, task.source_chat_id, [source(1)]), BatchPhase.LIVE
+        )
+
+    class ShouldNotSend:
+        async def deliver(self, *args, **kwargs):
+            raise AssertionError("paused task sent")
+
+    from relay.scheduler import SchedulerResult
+
+    scheduler = PersistentTaskScheduler(database, ShouldNotSend())
+    assert await scheduler.run_once(task.id, [], {}) is SchedulerResult.BLOCKED
+    async with database.session() as session:
+        stored = await session.get(RelayBatch, row.id)
+        assert stored.status is BatchStatus.QUEUED and stored.attempt_count == 0

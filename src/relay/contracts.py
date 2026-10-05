@@ -18,6 +18,13 @@ class ChatAccess:
 
 
 @dataclass(slots=True, frozen=True)
+class ResolvedChannel:
+    chat_id: int
+    title: str
+    username: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
 class ResolvedMessageLink:
     chat_id: int
     chat_title: str
@@ -71,6 +78,10 @@ class FloodWait(Exception):
     def __init__(self, seconds: int) -> None:
         super().__init__(f"Telegram FloodWait: {seconds}s")
         self.seconds = seconds
+
+
+class AmbiguousDeliveryError(RuntimeError):
+    """Telegram may have accepted a send whose response was not received."""
 
 
 class Detector(Protocol):

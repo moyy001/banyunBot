@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -14,11 +16,18 @@ from aiohttp import web
 from sqlalchemy import func, select
 
 from relay.account_pool import WebAccountLoginService
+from relay.audit_labels import (
+    audit_issue_payload,
+    audit_scope_label,
+    audit_status_label,
+    localize_audit_issue,
+)
+from relay.bot_menu import BotMenuService
 from relay.config import Settings
 from relay.contracts import TelegramGateway
 from relay.db import Database
 from relay.domain import AuditScope, BatchStatus, TaskStatus
-from relay.models import AuditLog, RelayAuditRun, RelayBatch, RelayTask, RunLog
+from relay.models import AuditLog, ChannelCatalogEntry, RelayAuditRun, RelayBatch, RelayTask, RunLog
 from relay.operator_tools import (
     PreviewNotFound,
     health_payload,
@@ -37,6 +46,8 @@ log = structlog.get_logger()
 
 Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 CSRF_KEY = web.RequestKey("relay_admin_csrf", str)
+FRONTEND_DIRECTORY = Path(__file__).parent / "static" / "app"
+OVERVIEW_PREMIUM_TIMEOUT_SECONDS = 1.0
 
 _TASK_LABELS = {
     "creating": "创建中",
@@ -53,8 +64,6 @@ _MODE_LABELS = {
     "history_only": "仅历史",
     "live_only": "仅实时",
 }
-_AUDIT_LABELS = {"passed": "通过", "warning": "警告", "failed": "失败"}
-_SCOPE_LABELS = {"inline": "即时", "final": "完结", "manual": "手动"}
 
 
 def _enum_value(value: object) -> str:
@@ -121,6 +130,7 @@ class AdminWebService:
         cookie_secure: bool,
         settings: Settings | None = None,
         bot_probe: Callable[[], Awaitable[object]] | None = None,
+        bot_menu: BotMenuService | None = None,
     ) -> None:
         self.enabled = enabled
         self.host = host
@@ -136,6 +146,7 @@ class AdminWebService:
             cookie_secure=cookie_secure,
             settings=settings,
             bot_probe=bot_probe,
+            bot_menu=bot_menu,
         )
         self._runner: web.AppRunner | None = None
 
@@ -169,6 +180,7 @@ def create_admin_app(
     cookie_secure: bool = False,
     settings: Settings | None = None,
     bot_probe: Callable[[], Awaitable[object]] | None = None,
+    bot_menu: BotMenuService | None = None,
 ) -> web.Application:
     session_ttl_seconds = 12 * 60 * 60
     sessions: dict[str, tuple[float, str]] = {}
@@ -178,6 +190,19 @@ def create_admin_app(
     overview_cache: tuple[float, dict[str, object]] | None = None
     preview_lock = asyncio.Lock()
     setup_lock = asyncio.Lock()
+    frontend_directory = FRONTEND_DIRECTORY
+
+    def frontend_page(request: web.Request) -> web.Response | None:
+        index = frontend_directory / "index.html"
+        if not index.is_file():
+            return None
+        html = index.read_text(encoding="utf-8")
+        csrf = request.get(CSRF_KEY, "")
+        # Server-generated URL-safe CSRF value; never embed the access token.
+        bootstrap = f"<script>const csrf='{csrf}';window.__RELAY_CSRF__=csrf;</script>"
+        return web.Response(
+            text=html.replace("</head>", bootstrap + "</head>"), content_type="text/html"
+        )
 
     def add_security_headers(response: web.StreamResponse) -> None:
         response.headers["Cache-Control"] = "no-store"
@@ -188,7 +213,7 @@ def create_admin_app(
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; style-src 'self' 'unsafe-inline'; "
             "script-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-            "connect-src 'self'; frame-ancestors 'none'; form-action 'self'"
+            "connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; form-action 'self'"
         )
 
     @web.middleware
@@ -203,7 +228,9 @@ def create_admin_app(
 
     @web.middleware
     async def authentication(request: web.Request, handler: Handler) -> web.StreamResponse:
-        if request.path in {"/admin/login", "/admin/health"}:
+        if request.path in {"/admin/login", "/admin/health"} or request.path.startswith(
+            "/admin/app/"
+        ):
             return await handler(request)
         supplied = request.cookies.get("relay_admin_session", "")
         now = time.monotonic()
@@ -245,13 +272,16 @@ def create_admin_app(
 
     app = web.Application(
         middlewares=[security_headers, api_errors, authentication],
-        client_max_size=64 * 1024,
+        client_max_size=3 * 1024 * 1024,
     )
 
     async def health(_: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "service": "telegram-relay-admin"})
 
     async def login_page(request: web.Request) -> web.Response:
+        frontend = frontend_page(request)
+        if frontend is not None:
+            return frontend
         error = request.query.get("error") == "1"
         return web.Response(
             text=_LOGIN_HTML.replace("__ERROR__", "访问令牌不正确，请重新输入。" if error else ""),
@@ -271,12 +301,17 @@ def create_admin_app(
         supplied = str(form.get("token", ""))
         if not hmac.compare_digest(supplied, token):
             login_throttle.failed(remote)
+            if "application/json" in request.headers.get("Accept", ""):
+                return web.json_response({"ok": False, "error": "invalid_admin_token"}, status=401)
             raise web.HTTPFound("/admin/login?error=1")
         login_throttle.succeeded(remote)
         session_value = secrets.token_urlsafe(32)
         csrf_value = secrets.token_urlsafe(32)
         sessions[session_value] = (time.monotonic() + session_ttl_seconds, csrf_value)
-        response = web.Response(status=302, headers={"Location": "/admin/"})
+        if "application/json" in request.headers.get("Accept", ""):
+            response = web.json_response({"ok": True, "csrf": csrf_value})
+        else:
+            response = web.Response(status=302, headers={"Location": "/admin/"})
         response.set_cookie(
             "relay_admin_session",
             session_value,
@@ -295,12 +330,18 @@ def create_admin_app(
         return response
 
     async def dashboard(request: web.Request) -> web.Response:
+        frontend = frontend_page(request)
+        if frontend is not None:
+            return frontend
         return web.Response(
             text=_DASHBOARD_HTML.replace("__CSRF__", request[CSRF_KEY]),
             content_type="text/html",
         )
 
     async def accounts_page(request: web.Request) -> web.Response:
+        frontend = frontend_page(request)
+        if frontend is not None:
+            return frontend
         return web.Response(
             text=_ACCOUNTS_HTML.replace("__CSRF__", request[CSRF_KEY]),
             content_type="text/html",
@@ -351,7 +392,7 @@ def create_admin_app(
     async def account_rotation(request: web.Request) -> web.Response:
         if account_login is None:
             return web.json_response({"ok": False, "error": "account_manager_disabled"}, status=503)
-        payload = await request.json()
+        payload = await account_body(request)
         if not isinstance(payload.get("enabled"), bool):
             return web.json_response({"ok": False, "error": "invalid_enabled"}, status=400)
         await account_login.pool.set_rotation_enabled(payload["enabled"])
@@ -362,22 +403,64 @@ def create_admin_app(
             return web.json_response({"ok": False, "error": "account_manager_disabled"}, status=503)
         return web.json_response({"ok": True, "assignments": await account_assignments(force=True)})
 
+    async def account_body(request: web.Request) -> dict[str, Any]:
+        try:
+            payload = await request.json()
+        except (ValueError, TypeError) as exc:
+            raise ValueError("请求内容不是有效 JSON") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("请求内容必须为对象")
+        return payload
+
     async def account_login_start(request: web.Request) -> web.Response:
         if account_login is None:
             return web.json_response({"ok": False, "error": "account_manager_disabled"}, status=503)
-        payload = await request.json()
+        payload = await account_body(request)
         try:
+            if any(key not in payload for key in ("api_id", "api_hash", "phone")):
+                return web.json_response(
+                    {"ok": False, "error": "invalid_account_input"}, status=400
+                )
+            supplied_id = payload.get("api_id")
+            if isinstance(supplied_id, bool) or not re.fullmatch(
+                r"[1-9][0-9]{0,9}", str(supplied_id)
+            ):
+                return web.json_response({"ok": False, "error": "invalid_api_id"}, status=400)
+            for key, default, error in (
+                ("api_hash", None, "invalid_api_hash"),
+                ("phone", None, "invalid_phone"),
+                ("label", "", "invalid_label"),
+            ):
+                if not isinstance(payload.get(key, default), str):
+                    return web.json_response({"ok": False, "error": error}, status=400)
+            expiry = payload.get("premium_expires_at")
+            if expiry is not None and not isinstance(expiry, str):
+                return web.json_response(
+                    {"ok": False, "error": "invalid_premium_expiry"}, status=400
+                )
             login_id = await account_login.start(
-                int(payload["api_id"]),
-                str(payload["api_hash"]).strip(),
-                str(payload["phone"]).strip(),
-                str(payload.get("label", "")).strip(),
-                str(payload.get("premium_expires_at", "")).strip() or None,
+                int(str(supplied_id)),
+                payload["api_hash"].strip(),
+                payload["phone"].strip(),
+                payload.get("label", "").strip(),
+                expiry.strip() or None if expiry is not None else None,
             )
         except (KeyError, TypeError, ValueError) as exc:
-            return web.json_response(
-                {"ok": False, "error": str(exc) or "invalid_account_input"}, status=400
-            )
+            error = str(exc)
+            if error not in {
+                "invalid_api_id",
+                "invalid_api_hash",
+                "invalid_phone",
+                "invalid_label",
+                "invalid_premium_expiry",
+                "too_many_pending_logins",
+                "login_service_closed",
+                "account_already_exists",
+                "phone_login_pending",
+                "account_verification_unavailable",
+            }:
+                error = "invalid_account_input"
+            return web.json_response({"ok": False, "error": error}, status=400)
         except Exception as exc:
             return web.json_response(
                 {"ok": False, "error": f"telegram_login_{type(exc).__name__}"}, status=400
@@ -387,27 +470,55 @@ def create_admin_app(
     async def account_login_complete(request: web.Request) -> web.Response:
         if account_login is None:
             return web.json_response({"ok": False, "error": "account_manager_disabled"}, status=503)
-        payload = await request.json()
+        payload = await account_body(request)
+        login_id = payload.get("login_id")
+        if (
+            not isinstance(login_id, str)
+            or not login_id
+            or len(login_id) > 100
+            or not isinstance(payload.get("code", ""), str)
+            or not isinstance(payload.get("password", ""), str)
+        ):
+            return web.json_response({"ok": False, "error": "invalid_login_input"}, status=400)
         try:
             result = await account_login.complete(
-                str(payload["login_id"]),
-                str(payload["code"]).strip(),
-                str(payload.get("password", "")),
+                login_id,
+                payload.get("code", "").strip(),
+                payload.get("password", ""),
             )
         except (KeyError, TypeError, ValueError) as exc:
-            return web.json_response(
-                {"ok": False, "error": str(exc) or "invalid_login_input"}, status=400
-            )
+            error = str(exc)
+            if error not in {
+                "invalid_code",
+                "invalid_password",
+                "code_expired",
+                "login session expired",
+                "login_service_closed",
+                "account_already_exists",
+                "account_verification_unavailable",
+            }:
+                error = "invalid_login_input"
+            return web.json_response({"ok": False, "error": error}, status=400)
         except Exception as exc:
             return web.json_response(
                 {"ok": False, "error": f"telegram_login_{type(exc).__name__}"}, status=400
             )
         return web.json_response({"ok": True, **result})
 
+    async def account_login_cancel(request: web.Request) -> web.Response:
+        if account_login is None:
+            return web.json_response({"ok": False, "error": "account_manager_disabled"}, status=503)
+        payload = await account_body(request)
+        login_id = payload.get("login_id")
+        if not isinstance(login_id, str) or not login_id or len(login_id) > 100:
+            return web.json_response({"ok": False, "error": "invalid_login_input"}, status=400)
+        cancelled = await account_login.cancel(login_id)
+        return web.json_response({"ok": True, "cancelled": cancelled})
+
     async def account_toggle(request: web.Request) -> web.Response:
         if account_login is None:
             return web.json_response({"ok": False, "error": "account_manager_disabled"}, status=503)
-        payload = await request.json()
+        payload = await account_body(request)
         if not isinstance(payload.get("enabled"), bool):
             return web.json_response({"ok": False, "error": "invalid_enabled"}, status=400)
         changed = await account_login.pool.set_enabled(
@@ -445,6 +556,11 @@ def create_admin_app(
                 before = {"status": _enum_value(task.status), "paused": task.paused}
 
             result: dict[str, Any] = {"ok": True, "task_id": task_id, "action": action}
+            if action in {"resume", "retry"} and not getattr(gateway, "has_reader", True):
+                return web.json_response(
+                    {"ok": False, "error": "请先登录搬运账号，再开始、恢复或补搬任务"},
+                    status=400,
+                )
             if action == "pause":
                 await supervisor.pause_task(task_id)
             elif action == "resume":
@@ -453,14 +569,29 @@ def create_admin_app(
                 report = await reconciler.audit_task(task_id, AuditScope.MANUAL)
                 result["audit"] = {
                     "status": report.status.value,
+                    "status_label": audit_status_label(report.status),
                     "checked_batches": report.checked_batches,
                     "checked_messages": report.checked_messages,
                     "issues": len(report.issues),
+                    "issue_details": [audit_issue_payload(item) for item in report.issues],
                 }
             else:
+                confirmation: dict[str, Any] = {}
+                if request.can_read_body:
+                    try:
+                        value = await request.json()
+                        if isinstance(value, dict):
+                            confirmation = value
+                    except (ValueError, TypeError):
+                        return web.json_response(
+                            {"ok": False, "error": "请求内容不是有效 JSON"}, status=400
+                        )
                 async with database.session() as session:
                     legacy = await ProcessingRepository(session).reset_failed(task_id)
-                    queued = await BatchQueueRepository(session).retry(task_id)
+                    queued = await BatchQueueRepository(session).retry(
+                        task_id,
+                        confirmed_not_delivered=confirmation.get("confirmed_not_delivered") is True,
+                    )
                     task = await session.get(RelayTask, task_id)
                 count = legacy + queued
                 if count:
@@ -489,9 +620,14 @@ def create_admin_app(
                 )
             result["task"] = after
             overview_cache = None
+            if bot_menu is not None:
+                result["bot_sync"] = await bot_menu.synchronize(task_id=task_id)
         return web.json_response(result)
 
     async def tools_page(request: web.Request) -> web.Response:
+        frontend = frontend_page(request)
+        if frontend is not None:
+            return frontend
         return web.Response(
             text=OPERATOR_HTML.replace("__CSRF__", request[CSRF_KEY]),
             content_type="text/html",
@@ -502,7 +638,9 @@ def create_admin_app(
             offset, limit = page_args(request.query)
         except ValueError:
             return web.json_response({"ok": False, "error": "invalid_pagination"}, status=400)
-        return web.json_response(await health_payload(database, supervisor, settings, gateway, offset, limit))
+        return web.json_response(
+            await health_payload(database, supervisor, settings, gateway, offset, limit)
+        )
 
     async def operations_setup(request: web.Request) -> web.Response:
         try:
@@ -513,7 +651,13 @@ def create_admin_app(
             return web.json_response({"ok": False, "error": "setup_busy"}, status=409)
         async with setup_lock:
             result = await setup_payload(
-                database, gateway, account_login, settings, bot_probe, offset, limit,
+                database,
+                gateway,
+                account_login,
+                settings,
+                bot_probe,
+                offset,
+                limit,
                 force=request.method == "POST",
             )
         return web.json_response(result)
@@ -528,15 +672,25 @@ def create_admin_app(
             except PreviewNotFound as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=404)
             except (InvalidRule, CustomEmojiInvariantError) as exc:
-                return web.json_response({"ok": False, "error": "invalid_rule_or_entity", "detail": str(exc)}, status=400)
+                return web.json_response(
+                    {"ok": False, "error": "invalid_rule_or_entity", "detail": str(exc)}, status=400
+                )
             except (ValueError, TypeError, UnicodeError):
-                return web.json_response({"ok": False, "error": "invalid_preview_input"}, status=400)
+                return web.json_response(
+                    {"ok": False, "error": "invalid_preview_input"}, status=400
+                )
             except TimeoutError:
                 return web.json_response({"ok": False, "error": "source_read_timeout"}, status=504)
             except Exception:
                 return web.json_response({"ok": False, "error": "preview_failed"}, status=500)
         return web.json_response(result)
 
+    async def admin_session(request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "csrf": request[CSRF_KEY], "username": "管理员"})
+
+    if frontend_directory.is_dir():
+        app.router.add_static("/admin/app/", frontend_directory, show_index=False)
+    app.router.add_get("/admin/api/session", admin_session)
     app.router.add_get("/admin/tools", tools_page)
     app.router.add_get("/admin/api/operations/health", operations_health)
     app.router.add_get("/admin/api/operations/setup", operations_setup)
@@ -553,8 +707,27 @@ def create_admin_app(
     app.router.add_post("/admin/api/accounts/assignments/refresh", refresh_account_assignments)
     app.router.add_post("/admin/api/accounts/login/start", account_login_start)
     app.router.add_post("/admin/api/accounts/login/complete", account_login_complete)
+    app.router.add_post("/admin/api/accounts/login/cancel", account_login_cancel)
     app.router.add_post("/admin/api/accounts/{account_id}/toggle", account_toggle)
     app.router.add_get("/admin/api/overview", overview)
+    from relay.admin_management import register_management_routes
+
+    def invalidate_overview() -> None:
+        nonlocal overview_cache
+        overview_cache = None
+
+    register_management_routes(
+        app, database, supervisor, gateway, settings, bot_menu, action_locks, invalidate_overview
+    )
+    from relay.authorization_admin import register_authorization_routes
+    from relay.channel_web import register_channel_routes
+    from relay.content_admin import register_content_routes
+
+    register_content_routes(app, database, supervisor, bot_menu, action_locks, invalidate_overview)
+    register_authorization_routes(
+        app, database, settings, supervisor, account_login, invalidate_overview
+    )
+    register_channel_routes(app, database, gateway, settings, invalidate=invalidate_overview)
     app.router.add_post("/admin/api/tasks/{task_id}/{action}", task_action)
     return app
 
@@ -567,7 +740,9 @@ async def _overview_payload(
     telegram_premium: bool | None = None
     if gateway is not None:
         try:
-            telegram_premium = await gateway.account_is_premium()
+            # Optional Telegram metadata must not hold up local task and channel data.
+            async with asyncio.timeout(OVERVIEW_PREMIUM_TIMEOUT_SECONDS):
+                telegram_premium = await gateway.account_is_premium()
         except Exception as exc:
             await log.awarning("premium_status_unavailable", error=type(exc).__name__)
     active_statuses = [
@@ -581,6 +756,15 @@ async def _overview_payload(
         BatchStatus.UNSUPPORTED,
     ]
     async with database.session() as session:
+        channel_counts = dict(
+            (
+                await session.execute(
+                    select(ChannelCatalogEntry.kind, func.count()).group_by(
+                        ChannelCatalogEntry.kind
+                    )
+                )
+            ).all()
+        )
         tasks = list(
             await session.scalars(select(RelayTask).order_by(RelayTask.id.desc()).limit(200))
         )
@@ -676,7 +860,7 @@ async def _overview_payload(
                 "audit": (
                     {
                         "status": _enum_value(latest_audit[task.id].status),
-                        "status_label": _label(_AUDIT_LABELS, latest_audit[task.id].status),
+                        "status_label": audit_status_label(latest_audit[task.id].status),
                         "issues": len(latest_audit[task.id].issues),
                         "completed_at": _iso(latest_audit[task.id].completed_at),
                     }
@@ -689,6 +873,11 @@ async def _overview_payload(
 
     return {
         "generated_at": datetime.now(UTC).isoformat(),
+        "onboarding": {
+            "account_ready": gateway is not None and bool(getattr(gateway, "has_reader", True)),
+            "source_channels": int(channel_counts.get("source", 0)),
+            "receiver_channels": int(channel_counts.get("receiver", 0)),
+        },
         "summary": {
             "tasks": total_tasks,
             "active": active_tasks,
@@ -706,12 +895,13 @@ async def _overview_payload(
                 "id": item.id,
                 "task_id": item.task_id,
                 "scope": _enum_value(item.scope),
-                "scope_label": _label(_SCOPE_LABELS, item.scope),
+                "scope_label": audit_scope_label(item.scope),
                 "status": _enum_value(item.status),
-                "status_label": _label(_AUDIT_LABELS, item.status),
+                "status_label": audit_status_label(item.status),
                 "checked_batches": item.checked_batches,
                 "checked_messages": item.checked_messages,
                 "issues": len(item.issues),
+                "issue_details": [localize_audit_issue(issue) for issue in item.issues],
                 "completed_at": _iso(item.completed_at),
             }
             for item in audits
@@ -770,6 +960,6 @@ function badge(status,paused,label){const bad=['error','failed','ambiguous','uns
 function renderTasks(){const q=$('search').value.trim().toLowerCase();const tasks=(snapshot?.tasks||[]).filter(t=>!q||`${t.id} ${t.source} ${t.target}`.toLowerCase().includes(q));$('taskGrid').innerHTML=tasks.map(t=>{const total=t.batches.total||0,success=t.batches.success||0,pct=total?Math.round(success*100/total):0;return `<article class="task"><div class="task-top"><div><h3>#${t.id} ${esc(t.source)}</h3><div class="route">→ ${esc(t.target)}</div></div>${badge(t.status,t.paused,t.status_label)}</div><div class="progress"><i style="width:${pct}%"></i></div><div class="facts"><div class="fact"><span>阶段</span><b>${esc(t.phase_label)}</b></div><div class="fact"><span>进度</span><b>${success}/${total}</b></div><div class="fact"><span>异常</span><b>${t.batches.failed}</b></div><div class="fact"><span>核对</span><b>${esc(t.audit?.status_label||'未核对')}</b></div><div class="fact"><span>自定义表情</span><b>保护开启</b></div></div><div class="actions"><button class="primary" data-id="${t.id}" data-action="audit">重新核对</button><button data-id="${t.id}" data-action="${t.paused?'resume':'pause'}">${t.paused?'恢复':'暂停'}</button><button data-id="${t.id}" data-action="retry">补搬失败</button></div></article>`}).join('')||'<div class="empty">没有匹配的任务</div>';document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>action(b.dataset.id,b.dataset.action,b))}
 function renderList(id,items,kind){$(id).innerHTML=items.map(x=>kind==='audit'?`<div class="row"><b>#${x.task_id}</b><span class="badge ${x.status==='passed'?'ok':x.status==='failed'?'bad':''}">${esc(x.status_label)}</span><span>${esc(x.scope_label)} · ${x.checked_batches} 批 / ${x.checked_messages} 条 · ${x.issues} 个问题</span><span class="muted time">${fmt(x.completed_at)}</span></div>`:`<div class="row"><b>${x.task_id?'#'+x.task_id:'系统'}</b><span class="badge ${x.level==='ERROR'?'bad':''}">${esc(x.level)}</span><span>${esc(x.event)}</span><span class="muted time">${fmt(x.created_at)}</span></div>`).join('')||'<div class="empty">暂无记录</div>'}
 async function load(){try{const r=await fetch('/admin/api/overview',{cache:'no-store'});if(!r.ok)throw new Error(`HTTP ${r.status}`);snapshot=await r.json();$('mTasks').textContent=snapshot.summary.tasks;$('mActive').textContent=snapshot.summary.active;$('mSuccess').textContent=snapshot.summary.successful_batches;$('mFailed').textContent=snapshot.summary.failed_batches;$('mPremium').textContent=snapshot.summary.telegram_premium===true?'已开通':snapshot.summary.telegram_premium===false?'未开通':'未知';$('sync').textContent='最近同步 '+fmt(snapshot.generated_at)+' · 已加载 '+snapshot.summary.runtime_loaded+' 个运行实例';renderTasks();renderList('auditList',snapshot.audits,'audit');renderList('eventList',snapshot.logs,'log')}catch(e){toast('读取后台数据失败：'+e.message,true)}}
-async function action(id,name,button){const old=button.textContent;button.disabled=true;button.textContent='处理中…';try{const r=await fetch(`/admin/api/tasks/${id}/${name}`,{method:'POST',headers:{'X-Relay-CSRF':csrf}});const data=await r.json();if(!r.ok||!data.ok)throw new Error(data.error||`HTTP ${r.status}`);toast(name==='audit'?`任务 #${id} 核对完成：${data.audit.status}，${data.audit.issues} 个问题`:name==='retry'?`任务 #${id} 已请求补搬 ${data.retry_count} 条`:`任务 #${id} 操作成功`);await load()}catch(e){toast('操作失败：'+e.message,true)}finally{button.disabled=false;button.textContent=old}}
+async function action(id,name,button){const old=button.textContent;button.disabled=true;button.textContent='处理中…';try{const r=await fetch(`/admin/api/tasks/${id}/${name}`,{method:'POST',headers:{'X-Relay-CSRF':csrf}});const data=await r.json();if(!r.ok||!data.ok)throw new Error(data.error||`HTTP ${r.status}`);toast(name==='audit'?`任务 #${id} 核对完成：${data.audit.status_label}，${data.audit.issues} 个问题`:name==='retry'?`任务 #${id} 已请求补搬 ${data.retry_count} 条`:`任务 #${id} 操作成功`);await load()}catch(e){toast('操作失败：'+e.message,true)}finally{button.disabled=false;button.textContent=old}}
 $('search').addEventListener('input',renderTasks);$('refresh').onclick=load;load();setInterval(load,15000);
 </script></body></html>"""

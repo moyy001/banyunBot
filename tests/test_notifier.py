@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from relay.domain import NotificationMode
+from relay.domain import AuditIssue, AuditReport, AuditScope, AuditStatus, NotificationMode
 from relay.notifier import BotNotifier
 
 
@@ -140,3 +140,44 @@ async def test_bind_chat_enables_private_and_group_mode() -> None:
     assert current.mode is NotificationMode.BOTH
     assert current.channel_id == -10088
     assert current.message_thread_id == 77
+
+
+@pytest.mark.asyncio
+async def test_audit_notification_uses_chinese_without_changing_report() -> None:
+    bot = FakeBot()
+    notifier = BotNotifier(
+        bot,
+        FakeDatabase(None),
+        private_user_ids=(42,),
+        default_mode=NotificationMode.PRIVATE,
+        channel_id=None,
+    )
+    report = AuditReport(
+        3,
+        AuditScope.FINAL,
+        AuditStatus.FAILED,
+        44,
+        51,
+        (
+            AuditIssue("SOURCE_MESSAGES_NOT_QUEUED", AuditStatus.FAILED, "missing=[140]"),
+            AuditIssue("SKIPPED_BATCHES_PRESENT", AuditStatus.WARNING, "batch_ids=[33]"),
+            AuditIssue(
+                "TIME_INTERVAL_LATE",
+                AuditStatus.WARNING,
+                "previous_batch=38 expected=6.000s actual=314.000s tolerance=10.000s",
+                39,
+            ),
+        ),
+        {},
+    )
+    assert await notifier.audit_report(report) == 1
+    text = bot.messages[0][1]
+    assert "结果：未通过" in text
+    assert "未进入搬运队列的来源帖子" in text and "[140]" in text
+    assert "主动跳过的批次" in text and "[33]" in text
+    assert "发送间隔超出预期（批次 #39）" in text
+    assert "实际间隔 314 秒" in text
+    assert "允许偏差 10 秒" in text
+    assert not any(issue.code in text for issue in report.issues)
+    assert "failed" not in text and "missing=" not in text
+    assert report.issues[0].detail == "missing=[140]"

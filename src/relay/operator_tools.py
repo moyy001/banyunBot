@@ -11,12 +11,12 @@ from typing import Any
 from sqlalchemy import func, select, text
 
 from relay.config import Settings
-from relay.domain import BatchStatus, RuleKind, TaskStatus, TextEntity
+from relay.content_policy import apply_content_policy, load_content_settings, parse_entities
+from relay.domain import BatchStatus, MessageBatch, RuleKind, SourceMessage, TaskStatus, TextEntity
 from relay.models import RelayBatch, RelayTask, TextRule
 from relay.rules import (
     InvalidRule,
     ReplacementRule,
-    apply_replacements_with_entities,
     custom_emoji_signature,
     validate_rule,
 )
@@ -177,6 +177,29 @@ async def health_payload(
                 .group_by(RelayBatch.task_id, RelayBatch.status)
             )
         ).all()
+        filtered_total = int(
+            await session.scalar(
+                select(func.count())
+                .select_from(RelayBatch)
+                .where(
+                    RelayBatch.status == BatchStatus.SKIPPED, RelayBatch.filter_reason.is_not(None)
+                )
+            )
+            or 0
+        )
+        filtered_tasks = dict(
+            (
+                await session.execute(
+                    select(RelayBatch.task_id, func.count())
+                    .where(
+                        RelayBatch.task_id.in_(ids),
+                        RelayBatch.status == BatchStatus.SKIPPED,
+                        RelayBatch.filter_reason.is_not(None),
+                    )
+                    .group_by(RelayBatch.task_id)
+                )
+            ).all()
+        )
     task_counts: dict[int, dict[str, int]] = {}
     for task_id, status, count in rows:
         task_counts.setdefault(task_id, {})[str(status)] = int(count)
@@ -217,6 +240,7 @@ async def health_payload(
             "pending": sum(counts.get(str(status), 0) for status in PENDING),
             "blocked": sum(counts.get(str(status), 0) for status in BLOCKING),
             "successful": counts.get(str(BatchStatus.SUCCESS), 0),
+            "filtered": filtered_total,
         },
         "heartbeat": heartbeat,
         "storage": storage,
@@ -231,6 +255,7 @@ async def health_payload(
                 "blocked": sum(
                     task_counts.get(task.id, {}).get(str(status), 0) for status in BLOCKING
                 ),
+                "filtered": filtered_tasks.get(task.id, 0),
                 "last_success_at": iso(task.last_delivery_succeeded_at),
                 "oldest_pending_at": iso(heads[task.id]["created_at"])
                 if task.id in heads
@@ -450,6 +475,7 @@ async def preview_payload(database: Any, gateway: Any, body: object) -> dict[str
         task = await session.get(RelayTask, body["task_id"])
         if task is None:
             raise PreviewNotFound("task_not_found")
+        content_settings = await load_content_settings(session, task.id)
         stored = list(
             await session.scalars(
                 select(TextRule)
@@ -476,6 +502,7 @@ async def preview_payload(database: Any, gateway: Any, body: object) -> dict[str
     if len(rules) > 20:
         raise InvalidRule("preview supports at most 20 rules")
     entities: list[TextEntity] = []
+    media = None
     mode = body.get("input_mode", "manual")
     if mode == "source":
         message_id = body.get("message_id")
@@ -497,10 +524,12 @@ async def preview_payload(database: Any, gateway: Any, body: object) -> dict[str
         if message is None:
             raise PreviewNotFound("source_message_not_found")
         original, entities = message.text, list(message.entities)
+        media = message.media
     elif mode == "manual":
         original = body.get("text")
         if not isinstance(original, str):
             raise ValueError("text_must_be_string")
+        entities = parse_entities(original, body.get("entities", []))
     else:
         raise ValueError("invalid_input_mode")
     if original is not None and len(original.encode("utf-16-le")) > 16_384:
@@ -508,15 +537,22 @@ async def preview_payload(database: Any, gateway: Any, body: object) -> dict[str
     if len(entities) > 256:
         raise ValueError("too_many_entities")
 
-    def transform() -> tuple[str | None, list[TextEntity]]:
-        result, mapped = apply_replacements_with_entities(original, entities, [])
-        for rule in sorted(rules, key=lambda item: item.priority):
-            result, mapped = apply_replacements_with_entities(result, mapped, [rule])
-            if result is not None and len(result.encode("utf-16-le")) > 16_384:
-                raise InvalidRule("preview result exceeds 8192 UTF-16 units")
-        return result, mapped
-
-    result, mapped = await asyncio.to_thread(transform)
+    batch = MessageBatch(
+        task.id,
+        task.source_chat_id,
+        [
+            SourceMessage(
+                task.source_chat_id,
+                1,
+                datetime.now(UTC),
+                text=original,
+                media=media,
+                entities=entities,
+            )
+        ],
+    )
+    transformed = await asyncio.to_thread(apply_content_policy, batch, content_settings, rules)
+    result, mapped = transformed.batch.messages[0].text, transformed.batch.messages[0].entities
     before = custom_emoji_signature(original, entities)
     after = custom_emoji_signature(result, mapped)
     return {
@@ -528,6 +564,8 @@ async def preview_payload(database: Any, gateway: Any, body: object) -> dict[str
         "original": original,
         "result": result,
         "changed": result != original,
+        "filtered": transformed.filtered,
+        "filter_reason": transformed.reason,
         "original_entities": [
             {
                 "kind": item.kind,

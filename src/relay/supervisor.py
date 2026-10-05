@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
 import structlog
 from sqlalchemy import or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from relay.batching import BatchAssembler, iter_history_batches
 from relay.contracts import TelegramGateway
@@ -22,7 +23,14 @@ from relay.domain import (
     TaskStatus,
 )
 from relay.locks import LockRegistry
-from relay.models import DetectorRule, RelayBatch, RelayTask, TextRule
+from relay.models import (
+    AuditLog,
+    DetectorRule,
+    HistoryFinalization,
+    RelayBatch,
+    RelayTask,
+    TextRule,
+)
 from relay.notifier import BotNotifier
 from relay.pacing import calculate_history_delay, pacing_from_task
 from relay.processing import BatchProcessor
@@ -58,6 +66,7 @@ class TaskRuntime:
     worker: asyncio.Task[None] | None = None
     bootstrap: asyncio.Task[None] | None = None
     wake_event: asyncio.Event = field(default_factory=asyncio.Event)
+    last_notified_block: tuple[int, str | None] | None = None
 
 
 class RelaySupervisor:
@@ -85,6 +94,9 @@ class RelaySupervisor:
         self.notifier = notifier
         self.reconciler = reconciler
         self.runtimes: dict[int, TaskRuntime] = {}
+        self._finalizers: dict[tuple[int, int], asyncio.Task[None]] = {}
+        self._finalization_retry_seconds = 30.0
+        self._closing = False
         self.by_source: dict[int, list[TaskRuntime]] = {}
         self._parallel = asyncio.Semaphore(max_task_concurrency)
         self.snapshot_root = snapshot_root
@@ -94,6 +106,7 @@ class RelaySupervisor:
         self.scheduler = PersistentTaskScheduler(database, processor, notifier, reconciler)
 
     async def start(self) -> None:
+        self._closing = False
         # Handler is installed before the first high-water mark is read. This closes the classic
         # history-to-live gap: new events are buffered until backfill and catch-up finish.
         install = getattr(self.gateway, "install_live_handler", None)
@@ -108,19 +121,27 @@ class RelaySupervisor:
 
         for runtime in await self._load_runtimes():
             self._activate_runtime(runtime)
+        await self._restore_history_finalizations()
 
     async def activate_task(self, task_id: int) -> None:
+        if not getattr(self.gateway, "has_reader", True):
+            # Content edits remain available while the process waits for account login.
+            return
+        await self.pause_task(task_id, persist=False)
         runtimes = await self._load_runtimes(task_id)
         if not runtimes:
             raise LookupError(f"task {task_id} not found or paused")
-        await self.pause_task(task_id, persist=False)
         self._activate_runtime(runtimes[0])
 
     async def pause_task(self, task_id: int, *, persist: bool = True) -> None:
+        requested_at = datetime.now(UTC)
         runtime = self.runtimes.pop(task_id, None)
         if runtime is not None:
             runtime.stop_requested = True
             runtime.stop_event.set()
+            runtime.wake_event.set()
+            if runtime.bootstrap is not None and runtime.bootstrap is not asyncio.current_task():
+                runtime.bootstrap.cancel()
             runtime.mode = RuntimeMode.STOPPED
             self._remove_source_runtime(runtime)
             try:
@@ -128,25 +149,97 @@ class RelaySupervisor:
             except asyncio.QueueFull:
                 # The worker exits at the next safe batch boundary.
                 pass
+            # Let any in-flight send finish. Replacing/deleting a runtime must not leave an
+            # older worker or bootstrap changing its queue and state behind the new runtime.
+            pending = [
+                job
+                for job in (runtime.worker, runtime.bootstrap)
+                if job is not None and job is not asyncio.current_task()
+            ]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         if persist:
             async with self.database.session() as session:
+                task = await session.get(RelayTask, task_id)
+                if task is not None and not task.paused:
+                    session.add(
+                        AuditLog(
+                            admin_user_id=0,
+                            action="relay.task_paused",
+                            object_type="relay_task",
+                            object_id=str(task_id),
+                            created_at=requested_at,
+                        )
+                    )
                 await session.execute(
                     update(RelayTask)
                     .where(RelayTask.id == task_id)
                     .values(paused=True, status=TaskStatus.PAUSED)
                 )
+            await self._notify_task_state(task_id)
 
     async def resume_task(self, task_id: int) -> None:
+        if not getattr(self.gateway, "has_reader", True):
+            raise ValueError("请先登录搬运账号，再开始或恢复任务")
         async with self.database.session() as session:
+            task = await session.get(RelayTask, task_id)
+            if task is not None and task.paused:
+                session.add(
+                    AuditLog(
+                        admin_user_id=0,
+                        action="relay.task_resumed",
+                        object_type="relay_task",
+                        object_id=str(task_id),
+                    )
+                )
             await session.execute(
                 update(RelayTask)
                 .where(RelayTask.id == task_id)
                 .values(paused=False, status=TaskStatus.BACKFILLING)
             )
         await self.activate_task(task_id)
+        await self._notify_task_state(task_id)
+
+    async def _notify_task_state(self, task_id: int) -> None:
+        callback = getattr(self.notifier, "task_state", None)
+        if callback is None:
+            return
+        try:
+            await callback(task_id)
+        except Exception as exc:
+            await log.aerror(
+                "task_progress_update_failed", task_id=task_id, error=type(exc).__name__
+            )
+
+    async def _notify_blocked(self, runtime: TaskRuntime) -> None:
+        callback = getattr(self.notifier, "blocked", None)
+        if callback is None:
+            return
+        async with self.database.session() as session:
+            row = await BatchQueueRepository(session).head(runtime.task.id)
+        if row is None or (
+            row.error_code not in {"AUTHORIZATION_BLOCKED", "ContentPolicyError"}
+            and row.status is not BatchStatus.UNSUPPORTED
+        ):
+            return
+        key = (row.id, row.error_code)
+        if runtime.last_notified_block == key:
+            return
+        try:
+            await callback(row)
+        except Exception as exc:
+            await log.aerror(
+                "blocked_notification_failed", task_id=runtime.task.id, error=type(exc).__name__
+            )
+        else:
+            runtime.last_notified_block = key
 
     async def stop(self) -> None:
+        self._closing = True
         pending: list[asyncio.Task[None]] = []
+        for job in self._finalizers.values():
+            job.cancel()
+            pending.append(job)
         for runtime in self.runtimes.values():
             runtime.stop_requested = True
             runtime.stop_event.set()
@@ -159,12 +252,21 @@ class RelaySupervisor:
                 pending.append(runtime.worker)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        self._finalizers.clear()
 
     async def on_live_message(self, message: SourceMessage) -> None:
         for runtime in self.by_source.get(message.chat_id, ()):  # tasks stay independent
             if runtime.task.relay_mode is RelayMode.HISTORY_ONLY:
                 continue
+            if runtime.task.relay_mode is RelayMode.LIVE_ONLY:
+                boundary = self._live_only_boundary(runtime.task)
+                if boundary is None or message.message_id <= boundary:
+                    # Telegram can deliver an old update after a new runtime has been activated.
+                    # Freezing the cursor and skipping rows already in the queue is not enough.
+                    continue
             batch = await self.assembler.from_message(runtime.task.id, message)
+            if runtime.stop_requested:
+                continue
             await self._enqueue_batch(runtime, batch, BatchPhase.LIVE)
             runtime.wake_event.set()
 
@@ -175,14 +277,28 @@ class RelaySupervisor:
                 async with self.database.session() as session:
                     safe_start = await TaskRepository(session).safe_resume_message_id(task)
                 current_highwater = await self.gateway.latest_message_id(task.source_chat_id)
-                frozen_end = (
-                    task.normalized_end_message_id
-                    or task.history_end_message_id
-                    or current_highwater
-                )
+                if (
+                    task.relay_mode is RelayMode.LIVE_ONLY
+                    and task.normalized_end_message_id is not None
+                ):
+                    # Zero is a valid creation baseline for an empty source channel.
+                    frozen_end = task.normalized_end_message_id
+                elif (
+                    task.relay_mode is RelayMode.LIVE_ONLY
+                    and task.history_end_message_id is not None
+                ):
+                    frozen_end = task.history_end_message_id
+                else:
+                    frozen_end = (
+                        task.normalized_end_message_id
+                        or task.history_end_message_id
+                        or current_highwater
+                    )
                 start_message_id, first_live_only_run = self._bootstrap_start(
                     task, safe_start, frozen_end
                 )
+                if task.relay_mode is RelayMode.LIVE_ONLY:
+                    await self._prepare_live_only_boundary(runtime, frozen_end)
                 if first_live_only_run:
                     # Establish a durable baseline. Restarts then catch up from this point rather
                     # than replaying messages that predate creation of a live-only task.
@@ -206,7 +322,9 @@ class RelaySupervisor:
                 if task.relay_mode is not RelayMode.HISTORY_ONLY and second_highwater > frozen_end:
                     await self._enqueue_range(
                         runtime,
-                        frozen_end + 1,
+                        max(start_message_id, frozen_end + 1)
+                        if task.relay_mode is RelayMode.LIVE_ONLY
+                        else frozen_end + 1,
                         second_highwater,
                         BatchPhase.LIVE,
                     )
@@ -241,22 +359,200 @@ class RelaySupervisor:
             pass
         await self._set_latest(runtime.task.id, high_water)
         async with self.database.session() as session:
-            await session.execute(
+            changed = await session.scalar(
                 update(RelayTask)
-                .where(RelayTask.id == runtime.task.id)
+                .where(RelayTask.id == runtime.task.id, RelayTask.paused.is_(False))
                 .values(
                     paused=True,
                     status=TaskStatus.COMPLETED,
                     high_water_message_id=high_water,
                 )
+                .returning(RelayTask.id)
+            )
+            finalize = changed is not None and await self._register_history_finalization(
+                session, runtime.task.id, high_water
             )
         await log.ainfo(
             "history_only_completed",
             task_id=runtime.task.id,
             high_water=high_water,
         )
-        await self._audit_history_complete(runtime.task.id, high_water)
-        await self._notify_history_complete(runtime.task.id, high_water)
+        if finalize:
+            self._schedule_history_finalization(runtime.task.id, high_water)
+
+    async def _enter_live_phase(self, task_id: int, high_water: int) -> None:
+        async with self.database.session() as session:
+            changed = await session.scalar(
+                update(RelayTask)
+                .where(RelayTask.id == task_id, RelayTask.paused.is_(False))
+                .values(status=TaskStatus.RUNNING, phase=TaskPhase.LIVE)
+                .returning(RelayTask.id)
+            )
+            finalize = changed is not None and await self._register_history_finalization(
+                session, task_id, high_water
+            )
+        if finalize:
+            self._schedule_history_finalization(task_id, high_water)
+
+    async def _register_history_finalization(
+        self, session: AsyncSession, task_id: int, high_water: int
+    ) -> bool:
+        if self.notifier is None and self.reconciler is None:
+            return False
+        task = await session.get(RelayTask, task_id)
+        if task is None or RelayMode(task.relay_mode) is RelayMode.LIVE_ONLY:
+            return False
+        record = await session.get(HistoryFinalization, (task_id, high_water))
+        if record is None:
+            session.add(HistoryFinalization(task_id=task_id, end_message_id=high_water))
+            return True
+        if record.completed_at is not None:
+            return False
+        if record.cancelled_at is not None:
+            # A later, explicit history run may reuse an end that was cancelled by
+            # switching to live-only. Old in-flight work cannot finish this generation.
+            record.generation += 1
+            record.cancelled_at = None
+            record.next_attempt_at = None
+            record.last_error = None
+            record.attempt_count = 0
+        return True
+
+    async def _restore_history_finalizations(self) -> None:
+        async with self.database.session() as session:
+            records = list(
+                await session.scalars(
+                    select(HistoryFinalization).where(
+                        HistoryFinalization.completed_at.is_(None),
+                        HistoryFinalization.cancelled_at.is_(None),
+                    )
+                )
+            )
+        for record in records:
+            self._schedule_history_finalization(record.task_id, record.end_message_id)
+
+    async def cancel_history_finalizations(self, task_id: int) -> None:
+        """Stop in-memory readback before a live-only mode change; persistence is transactional."""
+        jobs = [job for key, job in self._finalizers.items() if key[0] == task_id]
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+    def _schedule_history_finalization(self, task_id: int, high_water: int) -> None:
+        if self._closing or (self.reconciler is None and self.notifier is None):
+            return
+        key = (task_id, high_water)
+        if key in self._finalizers:
+            return
+
+        async def finalize() -> None:
+            cancelled = False
+            try:
+                await self._run_history_finalization(key)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            finally:
+                if self._finalizers.get(key) is asyncio.current_task():
+                    self._finalizers.pop(key, None)
+                if not cancelled and not self._closing:
+                    # Registration can reuse this key while the older generation is
+                    # finishing. Retire first, then restore any newer pending work.
+                    if await self._pending_history_finalization(key) is not None:
+                        self._schedule_history_finalization(*key)
+
+        self._finalizers[key] = asyncio.create_task(
+            finalize(), name=f"relay-history-finalize-{task_id}-{high_water}"
+        )
+
+    async def _pending_history_finalization(
+        self, key: tuple[int, int]
+    ) -> HistoryFinalization | None:
+        async with self.database.session() as session:
+            record = await session.get(HistoryFinalization, key)
+            if record is None or record.completed_at is not None or record.cancelled_at is not None:
+                return None
+            task = await session.get(RelayTask, key[0])
+            if task is None or RelayMode(task.relay_mode) is RelayMode.LIVE_ONLY:
+                record.cancelled_at = datetime.now(UTC)
+                record.next_attempt_at = None
+                return None
+            return record
+
+    async def _run_history_finalization(self, key: tuple[int, int]) -> None:
+        while not self._closing:
+            try:
+                record = await self._pending_history_finalization(key)
+                if record is None:
+                    return
+                if record.next_attempt_at is not None:
+                    due = record.next_attempt_at
+                    due = due.replace(tzinfo=UTC) if due.tzinfo is None else due.astimezone(UTC)
+                    delay = (due - datetime.now(UTC)).total_seconds()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                        continue
+                if record.attempt_count == 0:
+                    await self._notify_history_complete(*key)
+                # Revalidate after the best-effort notification, which may have awaited
+                # Telegram while a user switched mode or deleted this binding.
+                current = await self._pending_history_finalization(key)
+                if current is None:
+                    return
+                generation = current.generation
+                attempts = current.attempt_count + 1
+                error: str | None = None
+                try:
+                    completed = await self._audit_history_complete(*key)
+                    if not completed:
+                        error = "READBACK_NOT_COMPLETED"
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    completed = False
+                    error = type(exc).__name__
+                async with self.database.session() as session:
+                    values: dict[str, object] = {"attempt_count": attempts, "last_error": error}
+                    if completed:
+                        values.update(completed_at=datetime.now(UTC), next_attempt_at=None)
+                    else:
+                        retry = min(
+                            300.0,
+                            self._finalization_retry_seconds * 2 ** min(attempts - 1, 4),
+                        )
+                        values["next_attempt_at"] = datetime.now(UTC) + timedelta(seconds=retry)
+                    await session.execute(
+                        update(HistoryFinalization)
+                        .where(
+                            HistoryFinalization.task_id == key[0],
+                            HistoryFinalization.end_message_id == key[1],
+                            HistoryFinalization.generation == generation,
+                            HistoryFinalization.completed_at.is_(None),
+                            HistoryFinalization.cancelled_at.is_(None),
+                        )
+                        .values(**values)
+                    )
+                if completed:
+                    # This exact end is complete. A newer end retains its own pending row.
+                    return
+                if attempts == 1 or attempts & (attempts - 1) == 0:
+                    await log.awarning(
+                        "history_reconciliation_retry_scheduled",
+                        task_id=key[0],
+                        high_water=key[1],
+                        attempt=attempts,
+                        error=error,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await log.aerror(
+                    "history_finalization_worker_failed",
+                    task_id=key[0],
+                    high_water=key[1],
+                    error=type(exc).__name__,
+                )
+                await asyncio.sleep(self._finalization_retry_seconds)
 
     @staticmethod
     def _bootstrap_start(task: RelayTask, safe_start: int, high_water: int) -> tuple[int, bool]:
@@ -264,6 +560,58 @@ class RelaySupervisor:
             task.relay_mode == RelayMode.LIVE_ONLY and task.latest_processed_message_id is None
         )
         return (high_water + 1, True) if first_live_only_run else (safe_start, False)
+
+    @staticmethod
+    def _live_only_boundary(task: RelayTask) -> int | None:
+        if task.normalized_end_message_id is not None:
+            return task.normalized_end_message_id
+        return task.history_end_message_id
+
+    async def _prepare_live_only_boundary(self, runtime: TaskRuntime, boundary: int) -> None:
+        # Persist the fallback for older tasks that predate frozen endpoints. Live callbacks
+        # admit no updates until this baseline is known; catch-up then recovers the new ones.
+        runtime.task.normalized_end_message_id = boundary
+        async with self.database.session() as session:
+            task = await session.get(RelayTask, runtime.task.id)
+            if task is None:
+                return
+            if (
+                task.latest_processed_message_id is None
+                and task.normalized_start_message_id <= boundary
+            ):
+                session.add(
+                    AuditLog(
+                        admin_user_id=0,
+                        action="relay.live_only_boundary",
+                        object_type="relay_task",
+                        object_id=str(task.id),
+                        after={
+                            "excluded_start": task.normalized_start_message_id,
+                            "excluded_end": boundary,
+                        },
+                    )
+                )
+            task.normalized_end_message_id = boundary
+            skipped_ids = set(
+                await session.scalars(
+                    update(RelayBatch)
+                    .where(
+                        RelayBatch.task_id == task.id,
+                        RelayBatch.source_first_message_id <= boundary,
+                        RelayBatch.status.in_([BatchStatus.QUEUED, BatchStatus.UNSUPPORTED]),
+                    )
+                    .values(
+                        status=BatchStatus.SKIPPED,
+                        completed_at=datetime.now(UTC),
+                        error_code="LIVE_ONLY_BOUNDARY",
+                        error_detail="仅实时模式跳过创建或切换前内容，不拆分跨越边界的相册",
+                    )
+                    .returning(RelayBatch.id)
+                )
+            )
+            if task.blocked_batch_id in skipped_ids:
+                task.blocked_batch_id = None
+                task.failure_count = await BatchQueueRepository(session).count_blocking(task.id)
 
     def _remove_source_runtime(self, runtime: TaskRuntime) -> None:
         self.by_source[runtime.task.source_chat_id] = [
@@ -327,16 +675,31 @@ class RelaySupervisor:
                 await runtime.wake_event.wait()
                 runtime.wake_event.clear()
                 continue
+            # Consume the previous signal before checking the queue. Signals emitted while
+            # scheduling or discovering must survive until the subsequent wait.
+            runtime.wake_event.clear()
             async with self.locks.task(runtime.task.id):
+                if runtime.stop_requested:
+                    return
                 result = await self.scheduler.run_once(
                     runtime.task.id,
                     runtime.replacement_rules,
                     runtime.detector_rules,
                 )
-            if result is SchedulerResult.SENT:
+            if runtime.stop_requested:
+                return
+            if result in {SchedulerResult.SENT, SchedulerResult.FILTERED}:
+                runtime.last_notified_block = None
                 continue
             if result is SchedulerResult.BLOCKED:
-                runtime.wake_event.clear()
+                await self._notify_blocked(runtime)
+                async with self.database.session() as session:
+                    task = await session.get(RelayTask, runtime.task.id)
+                    paused = task is not None and task.paused
+                if paused:
+                    await self.pause_task(runtime.task.id, persist=False)
+                    await self._notify_task_state(runtime.task.id)
+                    return
                 await runtime.wake_event.wait()
                 continue
             if result is SchedulerResult.WAITING:
@@ -344,7 +707,6 @@ class RelaySupervisor:
                     await asyncio.wait_for(runtime.wake_event.wait(), timeout=1.0)
                 except TimeoutError:
                     pass
-                runtime.wake_event.clear()
                 continue
 
             if await self._phase(runtime) is TaskPhase.DRAINING:
@@ -353,18 +715,15 @@ class RelaySupervisor:
                         runtime, runtime.task.normalized_end_message_id or 0
                     )
                     return
-                await self._set_task_state(
-                    runtime.task.id, TaskStatus.RUNNING, None, TaskPhase.LIVE
-                )
-                await self._audit_history_complete(
-                    runtime.task.id, runtime.task.normalized_end_message_id or 0
-                )
-                await self._notify_history_complete(
+                # Persist the pending readback in the same transaction as the phase
+                # transition. Running it in the background never stalls new live posts.
+                await self._enter_live_phase(
                     runtime.task.id, runtime.task.normalized_end_message_id or 0
                 )
             if runtime.task.relay_mode is not RelayMode.HISTORY_ONLY:
                 await self._discover_gap(runtime)
-            runtime.wake_event.clear()
+            if runtime.stop_requested:
+                return
             try:
                 await asyncio.wait_for(
                     runtime.wake_event.wait(), timeout=self.gap_scan_interval_seconds
@@ -402,6 +761,8 @@ class RelaySupervisor:
             max_message_id=end,
         )
         async for batch in iter_history_batches(runtime.task.id, stream):
+            if runtime.stop_requested:
+                return
             await self._enqueue_batch(runtime, batch, phase)
 
     async def _enqueue_batch(
@@ -414,6 +775,15 @@ class RelaySupervisor:
 
         if not isinstance(batch, MessageBatch):
             raise TypeError("expected MessageBatch")
+        if runtime.stop_requested:
+            return
+        if runtime.task.relay_mode is RelayMode.LIVE_ONLY:
+            boundary = self._live_only_boundary(runtime.task)
+            if boundary is None or batch.first_message_id <= boundary:
+                # Check the assembled batch too: a new member can be a late update for an
+                # album that started before the boundary. Keep albums atomic instead of
+                # forwarding a partial or previously excluded source post.
+                return
         frozen = await materialize_batch(
             self.gateway,
             batch,
@@ -422,9 +792,13 @@ class RelaySupervisor:
             max_task_snapshot_bytes=self.max_task_snapshot_bytes,
         )
         async with self.database.session() as session:
+            if runtime.stop_requested:
+                return
             row = await BatchQueueRepository(session).enqueue(frozen, phase)
             should_notify = phase is BatchPhase.LIVE and row.notified_discovered_at is None
             row_id = row.id
+        # Delivery must not wait for a best-effort Bot notification or the next gap scan.
+        runtime.wake_event.set()
         if should_notify and self.notifier is not None:
             try:
                 await self.notifier.live_discovered(row)
@@ -453,20 +827,13 @@ class RelaySupervisor:
                 error=type(exc).__name__,
             )
 
-    async def _audit_history_complete(self, task_id: int, high_water: int) -> None:
+    async def _audit_history_complete(self, task_id: int, high_water: int) -> bool:
         if self.reconciler is None:
-            return
-        try:
-            from relay.domain import AuditScope
+            return True
+        from relay.domain import AuditScope
 
-            await self.reconciler.audit_task(task_id, AuditScope.FINAL, end_message_id=high_water)
-        except Exception as exc:
-            await log.aerror(
-                "history_reconciliation_failed",
-                task_id=task_id,
-                high_water=high_water,
-                error=type(exc).__name__,
-            )
+        await self.reconciler.audit_task(task_id, AuditScope.FINAL, end_message_id=high_water)
+        return True
 
     async def _reconcile_notifications(self) -> None:
         """Retry notification markers left empty by a prior bot/API failure."""
@@ -615,7 +982,11 @@ class RelaySupervisor:
         if phase is not None:
             values["phase"] = phase
         async with self.database.session() as session:
-            await session.execute(update(RelayTask).where(RelayTask.id == task_id).values(**values))
+            await session.execute(
+                update(RelayTask)
+                .where(RelayTask.id == task_id, RelayTask.paused.is_(False))
+                .values(**values)
+            )
 
     async def _set_latest(self, task_id: int, message_id: int) -> None:
         async with self.database.session() as session:

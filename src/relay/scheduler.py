@@ -7,12 +7,23 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 import structlog
+from sqlalchemy import select
 
+from relay.authorization import reserve_delivery, settle_delivery
+from relay.content_policy import FilteredBatch, apply_content_policy, load_content_settings
+from relay.contracts import AmbiguousDeliveryError
 from relay.db import Database
-from relay.domain import AuditStatus, BatchPhase, BatchStatus, HistoryPacingMode, TaskStatus
-from relay.models import RelayBatch, RelayTask
-from relay.processing import BatchProcessor
-from relay.queueing import BLOCKING_BATCH_STATUSES, BatchQueueRepository, row_to_batch
+from relay.domain import (
+    AuditStatus,
+    BatchPhase,
+    BatchStatus,
+    DeliveryOperationStatus,
+    HistoryPacingMode,
+    TaskStatus,
+)
+from relay.models import DeliveryOperation, RelayBatch, RelayTask
+from relay.processing import AuthorizationDeliveryDenied, BatchProcessor
+from relay.queueing import BLOCKING_BATCH_STATUSES, BatchQueueRepository, batch_key, row_to_batch
 from relay.rules import ReplacementRule
 
 if TYPE_CHECKING:
@@ -24,6 +35,7 @@ log = structlog.get_logger()
 
 class SchedulerResult(StrEnum):
     SENT = "sent"
+    FILTERED = "filtered"
     IDLE = "idle"
     WAITING = "waiting"
     BLOCKED = "blocked"
@@ -58,6 +70,29 @@ class PersistentTaskScheduler:
             row = await repository.head(task_id)
             if row is None:
                 return SchedulerResult.IDLE
+            task = await session.get(RelayTask, task_id)
+            if task is None:
+                return SchedulerResult.IDLE
+            if task.paused:
+                # A wakeup or a renewed grant must not silently resume a paused task.
+                return SchedulerResult.BLOCKED
+            if row.status in {BatchStatus.QUEUED, BatchStatus.UNSUPPORTED}:
+                try:
+                    content = apply_content_policy(
+                        row_to_batch(row),
+                        await load_content_settings(session, task_id),
+                        replacement_rules,
+                    )
+                except ValueError as exc:
+                    await repository.mark_failed(
+                        row,
+                        code=type(exc).__name__,
+                        detail=str(exc),
+                    )
+                    return SchedulerResult.BLOCKED
+                if content.filtered:
+                    await repository.mark_filtered(row, content.reason or "已按内容规则跳过")
+                    return SchedulerResult.FILTERED
             if row.status in BLOCKING_BATCH_STATUSES:
                 return SchedulerResult.BLOCKED
             if row.status is BatchStatus.SENDING:
@@ -68,13 +103,24 @@ class PersistentTaskScheduler:
                     ambiguous=True,
                 )
                 return SchedulerResult.BLOCKED
-            task = await session.get(RelayTask, task_id)
-            if task is None:
-                return SchedulerResult.IDLE
             previous = await repository.last_success(task_id)
             self._ensure_plan(task, row, previous, current_time)
             if row.due_at is not None and self._utc(row.due_at) > self._utc(current_time):
                 return SchedulerResult.WAITING
+            quota = await reserve_delivery(
+                self.database,
+                task.id,
+                batch_key(row_to_batch(row)),
+                getattr(getattr(self.processor, "settings", None), "admin_user_ids", frozenset()),
+            )
+            if not quota.allowed:
+                row.error_code = "AUTHORIZATION_BLOCKED"
+                row.error_detail = quota.reason
+                task.paused = True
+                task.status = TaskStatus.PAUSED
+                return SchedulerResult.BLOCKED
+            row.error_code = None
+            row.error_detail = None
             await repository.mark_sending(row)
             row_id = row.id
 
@@ -85,20 +131,60 @@ class PersistentTaskScheduler:
                 replacement_rules,
                 detector_rules,
                 durable_delivery=True,
+                prepared_batch=content.batch,
             )
+        except AuthorizationDeliveryDenied as exc:
+            async with self.database.session() as session:
+                stored = await session.get(RelayBatch, row_id)
+                current_task = await session.get(RelayTask, task_id)
+                if stored is not None:
+                    await settle_delivery(
+                        session,
+                        task_id,
+                        stored.batch_key,
+                        success=False,
+                        confirmed_not_delivered=True,
+                    )
+                    stored.status = BatchStatus.QUEUED
+                    stored.sending_started_at = None
+                    stored.error_code = "AUTHORIZATION_BLOCKED"
+                    stored.error_detail = str(exc)
+                    stored.attempt_count = max(0, stored.attempt_count - 1)
+                    operation = await session.scalar(
+                        select(DeliveryOperation).where(DeliveryOperation.batch_id == row_id)
+                    )
+                    if operation is not None:
+                        operation.status = DeliveryOperationStatus.FAILED
+                        operation.target_message_ids = None
+                        operation.error_detail = f"AUTHORIZATION_BLOCKED: 已在发送前阻止，{exc}"
+                        operation.attempt_count = max(0, operation.attempt_count - 1)
+                if current_task is not None:
+                    current_task.paused = True
+                    current_task.status = TaskStatus.PAUSED
+            return SchedulerResult.BLOCKED
         except BaseException as exc:
             async with self.database.session() as session:
                 stored = await session.get(RelayBatch, row_id)
                 if stored is not None:
                     await BatchQueueRepository(session).mark_failed(
                         stored,
-                        code="AMBIGUOUS_DELIVERY_EXCEPTION",
+                        code=(
+                            "AMBIGUOUS_SEND"
+                            if isinstance(exc, AmbiguousDeliveryError)
+                            else "AMBIGUOUS_DELIVERY_EXCEPTION"
+                        ),
                         detail=f"{type(exc).__name__}: {exc}",
                         ambiguous=True,
                     )
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return SchedulerResult.BLOCKED
+        if isinstance(result, FilteredBatch):
+            async with self.database.session() as session:
+                stored = await session.get(RelayBatch, row_id)
+                if stored is not None:
+                    await BatchQueueRepository(session).mark_filtered(stored, result.reason)
+            return SchedulerResult.FILTERED
         if result is None:
             async with self.database.session() as session:
                 stored = await session.get(RelayBatch, row_id)
@@ -112,7 +198,9 @@ class PersistentTaskScheduler:
         async with self.database.session() as session:
             stored = await session.get(RelayBatch, row_id)
             if stored is not None:
-                await BatchQueueRepository(session).mark_success(stored, list(result))
+                await BatchQueueRepository(session).mark_success(
+                    stored, list(result), delivered_batch=content.batch
+                )
         report = None
         if stored is not None and self.reconciler is not None:
             try:

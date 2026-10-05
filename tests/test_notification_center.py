@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -44,11 +45,16 @@ class LocalDatabase:
 class RecordingBot:
     def __init__(self) -> None:
         self.messages: list[tuple[int, str, int | None]] = []
+        self.edits: list[tuple[int, int, str]] = []
 
     async def send_message(
         self, destination: int, text: str, *, message_thread_id: int | None = None
-    ) -> None:
+    ) -> SimpleNamespace:
         self.messages.append((destination, text, message_thread_id))
+        return SimpleNamespace(message_id=len(self.messages))
+
+    async def edit_message_text(self, text: str, *, chat_id: int, message_id: int) -> None:
+        self.edits.append((chat_id, message_id, text))
 
 
 @pytest.fixture
@@ -81,6 +87,7 @@ async def create_task(database: LocalDatabase) -> RelayTask:
                 task_id=task.id,
                 mode=NotificationMode.PRIVATE,
                 private_user_id=7,
+                notify_live_discovered=True,
                 history_digest_every=2,
             )
         )
@@ -106,7 +113,7 @@ def row(task_id: int, message_id: int, phase: BatchPhase) -> RelayBatch:
 
 
 @pytest.mark.asyncio
-async def test_history_live_and_completion_messages_have_reconciliation_details(database) -> None:
+async def test_history_live_and_completion_reuse_one_progress_message(database) -> None:
     task = await create_task(database)
     async with database.session() as session:
         first = row(task.id, 1, BatchPhase.BACKFILL)
@@ -128,13 +135,15 @@ async def test_history_live_and_completion_messages_have_reconciliation_details(
     await notifier.delivered(second)
     await notifier.history_complete(task.id, 20)
 
-    texts = [text for _, text, _ in bot.messages]
-    assert len(texts) == 4
-    assert "来源频道发现新帖" in texts[0]
-    assert "实时搬运已发布" in texts[1]
-    assert "已送达批次：2" in texts[2]
-    assert "历史消息核对完成" in texts[3]
+    assert len(bot.messages) == 1
+    assert "实时搬运：监听中" in bot.messages[0][1]
+    assert len(bot.edits) == 1
+    assert bot.edits[0][:2] == (7, 1)
+    assert "▰▰▰▰▰▰▰▰▰▰ 100%" in bot.edits[0][2]
+    assert "成功 2 批" in bot.edits[0][2]
+    assert "历史完成，继续实时监听" in bot.edits[0][2]
     assert all(destination == 7 for destination, _, _ in bot.messages)
+    await notifier.close()
 
 
 class SuccessfulProcessor:

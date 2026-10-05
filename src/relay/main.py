@@ -4,10 +4,13 @@ import asyncio
 from typing import cast
 
 from aiogram import Bot, Dispatcher
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 
 from relay.account_pool import AccountStore, MultiAccountGateway, WebAccountLoginService
 from relay.admin_web import AdminWebService
 from relay.batching import BatchAssembler
+from relay.bot_login import BotLoginCoordinator
+from relay.bot_menu import BotMenuService
 from relay.bot_ui import build_router
 from relay.config import get_settings
 from relay.contracts import Detector, TelegramGateway
@@ -39,10 +42,10 @@ async def run() -> None:
         bool(settings.telegram_api_hash.get_secret_value()),
         bool(settings.telegram_user_session.get_secret_value()),
     )
-    if any(primary_fields) and not all(primary_fields):
+    if primary_fields[0] != primary_fields[1] or (primary_fields[2] and not all(primary_fields)):
         raise RuntimeError(
-            "TELEGRAM_API_ID, TELEGRAM_API_HASH and TELEGRAM_USER_SESSION "
-            "must be all set or all empty"
+            "TELEGRAM_API_ID and TELEGRAM_API_HASH must be configured together; "
+            "TELEGRAM_USER_SESSION requires both"
         )
     primary_gateway = TelethonGateway(settings) if all(primary_fields) else None
     account_store = AccountStore(settings.account_store_path)
@@ -54,6 +57,9 @@ async def run() -> None:
     gateway = cast(TelegramGateway, account_pool)
     account_login = WebAccountLoginService(account_pool)
     bot = Bot(settings.telegram_bot_token.get_secret_value())
+    bot_menu = BotMenuService(settings.account_store_path.parent / "bot-menu.json", bot, database)
+    bot_login = BotLoginCoordinator(settings, account_login, bot_menu)
+    bot.session.middleware(bot_menu.middleware)
     notifier = BotNotifier(
         bot,
         database,
@@ -115,19 +121,42 @@ async def run() -> None:
         cookie_secure=settings.admin_web_cookie_secure,
         settings=settings,
         bot_probe=bot.get_me,
+        bot_menu=bot_menu,
     )
+    bot_menu.supervisor = supervisor
     storage = SqlAlchemyFsmStorage(database)
-    dispatcher = Dispatcher(storage=storage)
+    dispatcher = Dispatcher(storage=storage, events_isolation=SimpleEventIsolation())
     dispatcher.include_router(
-        build_router(settings, database, gateway, supervisor, notifier, reconciler)
+        build_router(
+            settings,
+            database,
+            gateway,
+            supervisor,
+            notifier,
+            reconciler,
+            bot_menu,
+            account_login,
+            bot_login,
+        )
     )
 
     maintenance = MaintenanceService(database, settings)
     maintenance_task: asyncio.Task[None] | None = None
+    polling_task: asyncio.Task[None] | None = None
+    menu_task: asyncio.Task[None] | None = None
     try:
         await database.acquire_instance_lock()
+        await notifier.start()
         await account_pool.connect()
         await admin_web.start()
+        await bot_menu.synchronize(settings.admin_user_ids)
+        menu_task = asyncio.create_task(bot_menu.run(), name="relay-bot-menu-sync")
+        polling_task = asyncio.create_task(
+            dispatcher.start_polling(
+                bot, allowed_updates=dispatcher.resolve_used_update_types(), handle_signals=False
+            ),
+            name="relay-admin-bot",
+        )
         if not account_pool.has_reader:
             settings.health_file.parent.mkdir(parents=True, exist_ok=True)
             settings.health_file.touch()
@@ -136,13 +165,22 @@ async def run() -> None:
         await maintenance.startup_recover()
         await supervisor.start()
         maintenance_task = asyncio.create_task(maintenance.run(), name="relay-maintenance")
-        await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types())
+        await polling_task
     finally:
+        if menu_task is not None:
+            menu_task.cancel()
+            await asyncio.gather(menu_task, return_exceptions=True)
+        if polling_task is not None:
+            polling_task.cancel()
+            await asyncio.gather(polling_task, return_exceptions=True)
         if maintenance_task is not None:
             maintenance_task.cancel()
             await asyncio.gather(maintenance_task, return_exceptions=True)
         await admin_web.stop()
+        await bot_login.close()
+        await account_login.close()
         await supervisor.stop()
+        await notifier.close()
         await gateway.disconnect()
         await bot.session.close()
         await storage.close()

@@ -2,23 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import random
-from dataclasses import replace
 
 import structlog
 from sqlalchemy import select
 
+from relay.authorization import finish_delivery, reserve_delivery
 from relay.config import Settings
-from relay.contracts import FloodWait, Notifier, TelegramGateway
+from relay.content_policy import FilteredBatch, apply_content_policy, load_content_settings
+from relay.contracts import AmbiguousDeliveryError, FloodWait, Notifier, TelegramGateway
 from relay.db import Database
 from relay.detectors import DetectionPipeline
 from relay.domain import DetectionHit, MessageBatch
 from relay.models import Album, DetectionEvent, RelayTask
+from relay.queueing import batch_key
 from relay.rate_limit import AccountRateLimiter
 from relay.repositories import ProcessingRepository
 from relay.rules import (
-    CustomEmojiInvariantError,
     ReplacementRule,
-    apply_replacements_with_entities,
     contains_custom_emoji,
 )
 
@@ -31,6 +31,10 @@ class DeliveryInvariantError(RuntimeError):
 
 class PremiumRequiredError(RuntimeError):
     """A batch contains custom emoji that this sender account cannot preserve."""
+
+
+class AuthorizationDeliveryDenied(RuntimeError):
+    """A retained batch must wait for its owner's authorization or daily allowance."""
 
 
 class BatchProcessor:
@@ -57,15 +61,13 @@ class BatchProcessor:
         replacement_rules: list[ReplacementRule],
         detector_rules: dict[str, list[str]],
     ) -> bool:
-        return (
-            await self.deliver(
-                task,
-                batch,
-                replacement_rules,
-                detector_rules,
-            )
-            is not None
+        result = await self.deliver(
+            task,
+            batch,
+            replacement_rules,
+            detector_rules,
         )
+        return result is not None and not isinstance(result, FilteredBatch)
 
     async def deliver(
         self,
@@ -75,8 +77,22 @@ class BatchProcessor:
         detector_rules: dict[str, list[str]],
         *,
         durable_delivery: bool = False,
-    ) -> list[int] | None:
+        prepared_batch: MessageBatch | None = None,
+    ) -> list[int] | FilteredBatch | None:
         batch.ordered()
+        try:
+            if prepared_batch is None:
+                async with self.database.session() as session:
+                    content_settings = await load_content_settings(session, task.id)
+                content_result = apply_content_policy(batch, content_settings, replacement_rules)
+                if content_result.filtered:
+                    return FilteredBatch(content_result.reason or "已按内容规则跳过")
+                transformed = content_result.batch
+            else:
+                transformed = prepared_batch
+        except ValueError as exc:
+            await self._final_failure(task.id, batch, exc)
+            return None
         unsupported = [message for message in batch.messages if not message.supported]
         if unsupported:
             detail = "; ".join(
@@ -113,24 +129,18 @@ class BatchProcessor:
             return None
         await self._record_album(original_batch)
 
-        transformed_messages = []
-        try:
-            for message in batch.messages:
-                text, entities = apply_replacements_with_entities(
-                    message.text, message.entities, replacement_rules
-                )
-                transformed_messages.append(replace(message, text=text, entities=entities))
-        except CustomEmojiInvariantError as exc:
-            await self._final_failure(task.id, batch, exc)
-            return None
-        if any(contains_custom_emoji(message.entities) for message in batch.messages):
+        transformed = MessageBatch(
+            task.id,
+            batch.source_chat_id,
+            [message for message in transformed.messages if message.message_id in claimed_ids],
+        ).ordered()
+        if any(contains_custom_emoji(message.entities) for message in transformed.messages):
             if not await self.gateway.account_is_premium():
                 premium_error = PremiumRequiredError(
                     "搬运账号不是 Telegram Premium；已在发送前阻断会员自定义表情帖子"
                 )
                 await self._final_failure(task.id, batch, premium_error)
                 return None
-        transformed = MessageBatch(task.id, batch.source_chat_id, transformed_messages)
 
         hits = await self._detect(task.id, transformed, detector_rules)
         if hits:
@@ -143,19 +153,76 @@ class BatchProcessor:
             except Exception as exc:
                 await log.aerror("detection_notification_failed", error=type(exc).__name__)
 
+        return await self._send_authorized(task, batch, transformed, durable_delivery)
+
+    async def _send_authorized(
+        self,
+        task: RelayTask,
+        batch: MessageBatch,
+        transformed: MessageBatch,
+        durable_delivery: bool,
+    ) -> list[int] | None:
+        key = batch_key(batch)
+        decision = await reserve_delivery(
+            self.database,
+            task.id,
+            key,
+            getattr(self.settings, "admin_user_ids", frozenset()),
+        )
+        if not decision.allowed:
+            raise AuthorizationDeliveryDenied(decision.reason)
+        try:
+            result = await self._send_attempts(task, batch, transformed, durable_delivery)
+        except AuthorizationDeliveryDenied:
+            await finish_delivery(
+                self.database, task.id, key, success=False, confirmed_not_delivered=True
+            )
+            raise
+        except BaseException:
+            # A cancellation or exception may cross a network send boundary. Retain the
+            # reservation until an administrator verifies its receipt instead of double spending.
+            await finish_delivery(self.database, task.id, key, success=False, ambiguous=True)
+            raise
+        await finish_delivery(self.database, task.id, key, success=bool(result))
+        return result
+
+    async def _send_attempts(
+        self,
+        task: RelayTask,
+        batch: MessageBatch,
+        transformed: MessageBatch,
+        durable_delivery: bool,
+    ) -> list[int] | None:
         for attempt in range(1, self.settings.max_retry_attempts + 1):
-            if not durable_delivery:
-                async with self.database.session() as session:
-                    await ProcessingRepository(session).mark_processing(batch)
+            processing_marked = False
             while True:
                 try:
                     await self.rate_limiter.wait()
+                    allowance = await reserve_delivery(
+                        self.database,
+                        task.id,
+                        batch_key(batch),
+                        getattr(self.settings, "admin_user_ids", frozenset()),
+                    )
+                    if not allowance.allowed:
+                        raise AuthorizationDeliveryDenied(allowance.reason)
+                    if not durable_delivery and not processing_marked:
+                        async with self.database.session() as session:
+                            await ProcessingRepository(session).mark_processing(batch)
+                        processing_marked = True
                     target_ids = await self.gateway.send_batch(task.target_chat_id, transformed)
                     if len(target_ids) != len(transformed.messages):
-                        raise DeliveryInvariantError(
+                        mismatch = DeliveryInvariantError(
                             "target member count mismatch: "
-                            f"expected={len(transformed.messages)} actual={len(target_ids)}"
+                            f"expected={len(transformed.messages)} actual={len(target_ids)} "
+                            f"received_target_ids={target_ids}"
                         )
+                        # The gateway has crossed the send boundary. A partial or empty
+                        # receipt cannot prove that nothing was delivered to Telegram.
+                        raise AmbiguousDeliveryError(
+                            f"DeliveryInvariantError: {mismatch}; "
+                            "目标发送回执不完整，禁止自动重发，请先核对目标频道"
+                        ) from mismatch
                     if not durable_delivery:
                         async with self.database.session() as session:
                             await ProcessingRepository(session).mark_success(batch, target_ids)
@@ -166,6 +233,8 @@ class BatchProcessor:
                         target_ids=target_ids,
                     )
                     return target_ids
+                except AuthorizationDeliveryDenied:
+                    raise
                 except FloodWait as exc:
                     # Server-mandated waiting is not a failed attempt. Stay in this inner loop.
                     await log.awarning("flood_wait", task_id=task.id, seconds=exc.seconds)
@@ -175,6 +244,16 @@ class BatchProcessor:
                 except DeliveryInvariantError as exc:
                     await self._final_failure(task.id, batch, exc)
                     return None
+                except AmbiguousDeliveryError as exc:
+                    await self._final_failure(task.id, batch, exc)
+                    raise
+                except (OSError, TimeoutError) as exc:
+                    # Retrying a send without its receipt can duplicate an accepted post.
+                    ambiguous_error = AmbiguousDeliveryError(
+                        f"发送结果不明，禁止自动重发，请先核对目标频道：{type(exc).__name__}"
+                    )
+                    await self._final_failure(task.id, batch, ambiguous_error)
+                    raise ambiguous_error from exc
                 except Exception as exc:
                     if attempt >= self.settings.max_retry_attempts:
                         await self._final_failure(task.id, batch, exc)

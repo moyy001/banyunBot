@@ -45,3 +45,4 @@ wait_for_app() {
   compose logs --tail=150 app >&2 || true
   return 1
 }
+

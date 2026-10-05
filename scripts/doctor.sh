@@ -32,3 +32,4 @@ df -h "$PROJECT_DIR" || true
 printf '\n应用最近 30 行日志：\n'
 compose logs --tail=30 app || true
 exit "$failed"
+

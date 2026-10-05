@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from relay.authorization import ensure_can_create
+from relay.authorization_models import TaskOwnership
 from relay.contracts import ResolvedMessageLink, TelegramGateway
 from relay.domain import RelayMode, TaskPhase, TaskStatus
 from relay.models import NotificationSetting, RelayTask
@@ -29,10 +33,16 @@ class TaskDraft:
 
 
 class TaskApplicationService:
-    def __init__(self, session: AsyncSession, gateway: TelegramGateway) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        gateway: TelegramGateway,
+        admin_ids: Collection[int] | None = None,
+    ) -> None:
         self.session = session
         self.gateway = gateway
         self.tasks = TaskRepository(session)
+        self.admin_ids = frozenset(admin_ids) if admin_ids is not None else None
 
     async def resolve_start(self, link: str) -> ResolvedMessageLink:
         resolved = await self.gateway.resolve_message_link(link)
@@ -82,6 +92,21 @@ class TaskApplicationService:
         )
 
     async def create(self, draft: TaskDraft, admin_user_id: int) -> RelayTask:
+        # Existing administrative call sites remain compatible; customer routers pass real admins.
+        await ensure_can_create(
+            self.session,
+            admin_user_id,
+            self.admin_ids if self.admin_ids is not None else {admin_user_id},
+        )
+        if self.session.get_bind().dialect.name == "postgresql":
+            # Web and Bot can confirm different drafts at the same time. Hold the graph
+            # write lock until commit so their fresh cycle checks see each committed edge.
+            await self.session.execute(
+                text("SELECT pg_advisory_xact_lock(:mapping_graph)"),
+                {"mapping_graph": 0x54475242},
+            )
+        if await self.tasks.would_create_cycle(draft.source.chat_id, draft.target_chat_id):
+            raise TaskValidationError("该映射会形成搬运循环，请重新检查频道绑定")
         task = RelayTask(
             source_chat_id=draft.source.chat_id,
             source_title=draft.source.chat_title,
@@ -108,6 +133,7 @@ class TaskApplicationService:
         )
         self.session.add(task)
         await self.session.flush()
+        self.session.add(TaskOwnership(task_id=task.id, user_id=admin_user_id))
         task_notification = NotificationSetting(task_id=task.id, private_user_id=admin_user_id)
         self.session.add(task_notification)
         await self.session.flush()

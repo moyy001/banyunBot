@@ -1,4 +1,13 @@
 .env
+.env.local.tmp
+.generated_session
+.install_complete
+.local/
+# Helpers for this already-configured Windows test machine, not portable installers.
+/启动本地服务.*
+/停止本地服务.*
+/本地测试说明.md
+src/relay/static/app/
 .venv/
 __pycache__/
 *.py[cod]
@@ -12,3 +21,4 @@ data/
 backups/
 *.session
 *.session-journal
+

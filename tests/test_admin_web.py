@@ -12,10 +12,13 @@ from aiohttp.test_utils import TestClient, TestServer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+import relay.admin_web as admin_web_module
 from relay.admin_web import create_admin_app
+from relay.bot_menu import BotMenuService
 from relay.bot_ui import NOTIFICATION_PRESETS
 from relay.config import Settings
 from relay.domain import (
+    AuditScope,
     AuditStatus,
     BatchPhase,
     BatchStatus,
@@ -26,9 +29,79 @@ from relay.domain import (
     TaskStatus,
     TextEntity,
 )
-from relay.models import AuditLog, Base, RelayBatch, RelayTask, TextRule
+from relay.models import (
+    AuditLog,
+    Base,
+    DetectorRule,
+    NotificationSetting,
+    RelayAuditRun,
+    RelayBatch,
+    RelayTask,
+    TextRule,
+)
 
 TOKEN = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.mark.asyncio
+async def test_vue_login_uses_server_session_and_csrf(database) -> None:
+    client = await client_for(database)
+    try:
+        assert (await client.get("/admin/api/session")).status == 401
+        rejected = await client.post(
+            "/admin/login", data={"token": "wrong"}, headers={"Accept": "application/json"}
+        )
+        assert rejected.status == 401
+        assert (await rejected.json())["error"] == "invalid_admin_token"
+        response = await client.post(
+            "/admin/login", data={"token": TOKEN}, headers={"Accept": "application/json"}
+        )
+        assert response.status == 200
+        data = await response.json()
+        assert data["ok"] is True
+        assert response.cookies["relay_admin_session"]["httponly"]
+        session = await client.get("/admin/api/session")
+        assert (await session.json())["csrf"] == data["csrf"]
+        rejected = await client.post("/admin/logout", data={"csrf": "wrong"})
+        assert rejected.status == 403
+        assert (await client.get("/admin/api/session")).status == 200
+        await client.post("/admin/logout", data={"csrf": data["csrf"]})
+        assert (await client.get("/admin/api/session")).status == 401
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_vue_assets_public_but_business_data_and_page_protected(
+    database, monkeypatch, tmp_path
+) -> None:
+    assets = tmp_path / "app"
+    assets.mkdir()
+    (assets / "index.html").write_text(
+        '<html><head><title>Telegram Relay</title></head><body><div id="app"></div></body></html>',
+        encoding="utf-8",
+    )
+    (assets / "application.css").write_text("body { margin: 0; }", encoding="utf-8")
+    monkeypatch.setattr(admin_web_module, "FRONTEND_DIRECTORY", assets)
+    client = await client_for(database)
+    try:
+        asset = await client.get("/admin/app/application.css")
+        assert asset.status == 200
+        assert "text/css" in asset.headers["Content-Type"]
+        assert (await client.get("/admin/api/overview")).status == 401
+        page = await client.get("/admin/accounts", allow_redirects=False)
+        assert page.status == 302
+        await login(client)
+        for path in ("/admin/", "/admin/accounts", "/admin/tools"):
+            page = await client.get(path)
+            body = await page.text()
+            assert page.status == 200
+            assert '<div id="app">' in body
+            assert TOKEN not in body
+            assert re.search(r"const csrf='[^']+'", body)
+        assert (await client.get("/admin/app/missing.js")).status == 404
+    finally:
+        await client.close()
 
 
 class LocalDatabase:
@@ -50,6 +123,11 @@ class FakeSupervisor:
     def __init__(self, database: LocalDatabase) -> None:
         self.database = database
         self.runtimes: dict[int, object] = {}
+        self.activated: list[int] = []
+        self.notifier = None
+
+    async def activate_task(self, task_id: int) -> None:
+        self.activated.append(task_id)
 
     async def pause_task(self, task_id: int, *, persist: bool = True) -> None:
         if persist:
@@ -204,6 +282,7 @@ async def client_for(
     settings: Settings | None = None,
     bot_probe=None,
     loaded_ids: tuple[int, ...] = (),
+    bot_menu: BotMenuService | None = None,
 ) -> TestClient:
     supervisor = FakeSupervisor(database)
     supervisor.runtimes = dict.fromkeys(loaded_ids)
@@ -216,6 +295,7 @@ async def client_for(
         token=TOKEN,
         settings=settings,
         bot_probe=bot_probe,
+        bot_menu=bot_menu,
     )
     client = TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True))
     await client.start_server()
@@ -234,6 +314,368 @@ async def csrf_token(client: TestClient) -> str:
     match = re.search(r"const csrf='([^']+)'", body)
     assert match is not None
     return match.group(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["history", "live"])
+async def test_random_pacing_rejects_zero_max_below_minimum_without_changing_task(
+    database, stage
+) -> None:
+    task = await create_task(database)
+    client = await client_for(database)
+    try:
+        await login(client)
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        base = f"/admin/api/management/tasks/{task.id}"
+        before = (await (await client.get(base)).json())["task"]
+        payload = {
+            "mode": before["mode"],
+            "history": before["history"],
+            "live": before["live"],
+        }
+        payload[stage] = {
+            **payload[stage],
+            "mode": "random_interval",
+            "min_delay_seconds": 10,
+            "max_delay_seconds": 0,
+        }
+        response = await client.post(base + "/settings", json=payload, headers=headers)
+        assert response.status == 400
+        assert "最大等待不能小于最小等待" in (await response.json())["error"]
+        after = (await (await client.get(base)).json())["task"]
+        assert after == before
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_web_settings_rules_notifications_share_persisted_bot_state(database) -> None:
+    from relay.bot_ui import task_card
+    from relay.pacing import IMMEDIATE_PACING, ORIGINAL_PACING, pacing_payload
+
+    task = await create_task(database)
+    async with database.session() as session:
+        session.add(NotificationSetting(task_id=task.id, private_user_id=123))
+    client = await client_for(database)
+    try:
+        await login(client)
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        base = f"/admin/api/management/tasks/{task.id}"
+        assert (await client.post(base + "/settings", json={})).status == 403
+        response = await client.post(
+            base + "/settings",
+            json={
+                "mode": "history_and_live",
+                "history": {
+                    **pacing_payload(ORIGINAL_PACING),
+                    "mode": "fixed_interval",
+                    "fixed_delay_seconds": 37,
+                },
+                "live": pacing_payload(IMMEDIATE_PACING),
+            },
+            headers=headers,
+        )
+        assert response.status == 200
+        card = await task_card(database, task.id)
+        assert card is not None and "37 秒" in card[0]
+        invalid = await client.post(
+            base + "/text-rules",
+            json={"kind": "regex", "pattern": "^", "replacement": "bad"},
+            headers=headers,
+        )
+        assert invalid.status == 400
+        response = await client.post(
+            base + "/text-rules",
+            json={
+                "kind": "plain",
+                "pattern": "old",
+                "replacement": "new",
+                "enabled": True,
+                "ignore_case": False,
+            },
+            headers=headers,
+        )
+        assert response.status == 200
+        detail = await (await client.get(base)).json()
+        assert len(detail["texts"]) == 1
+        rule = detail["texts"][0]
+        response = await client.post(
+            base + "/text-rules", json={**rule, "replacement": "updated"}, headers=headers
+        )
+        assert response.status == 200
+        async with database.session() as session:
+            stored = await session.get(TextRule, rule["id"])
+            assert stored.replacement == "updated" and not stored.ignore_case
+        notification = detail["notifications"]
+        notification.update(
+            mode="both",
+            channel_id="-1001234567890",
+            message_thread_id=42,
+            notify_live_delivered=False,
+        )
+        assert (
+            await client.post(base + "/notifications", json=notification, headers=headers)
+        ).status == 200
+        async with database.session() as session:
+            stored = await session.get(NotificationSetting, task.id)
+            assert stored.channel_id == -1001234567890 and stored.message_thread_id == 42
+            assert stored.notify_live_delivered is False
+        assert (
+            await client.post(
+                base + "/image-rules", json={"detector": "qr", "pattern": "*"}, headers=headers
+            )
+        ).status == 200
+        detail = await (await client.get(base)).json()
+        assert detail["images"][0]["pattern"] == "*"
+        assert (
+            await client.post(
+                base + "/text-rules", json={"id": rule["id"], "action": "delete"}, headers=headers
+            )
+        ).status == 200
+        assert (await (await client.get(base)).json())["texts"] == []
+        bad = await client.post(
+            base + "/notifications", json={**notification, "channel_id": ""}, headers=headers
+        )
+        assert bad.status == 400 and (await bad.json())["ok"] is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start_paused", [False, True])
+async def test_web_creation_uses_permission_and_album_validation(
+    database, monkeypatch, start_paused
+) -> None:
+    from relay.contracts import ChatAccess, ResolvedMessageLink
+
+    class Gateway:
+        async def resolve_message_link(self, link):
+            return ResolvedMessageLink(-101, "source", 11, 900, 10, 12)
+
+        async def inspect_chat_access(self, chat_id):
+            return ChatAccess(chat_id, "target", True, chat_id != -300, chat_id != -300)
+
+        async def latest_message_id(self, chat_id):
+            return 99
+
+        async def expand_album_boundary(self, chat_id, message_id):
+            return 98, 100
+
+    activated: list[int] = []
+
+    async def track_activation(self, task_id):
+        activated.append(task_id)
+
+    monkeypatch.setattr(FakeSupervisor, "activate_task", track_activation)
+    client = await client_for(database, gateway=Gateway())
+    try:
+        await login(client)
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        payload = {
+            "source_link": "https://t.me/source/11",
+            "target_id": "-300",
+            "mode": "history_and_live",
+        }
+        if start_paused:
+            payload["start_paused"] = True
+        response = await client.post("/admin/api/management/tasks", json=payload, headers=headers)
+        assert response.status == 400
+        payload["target_id"] = "-200"
+        response = await client.post("/admin/api/management/tasks", json=payload, headers=headers)
+        assert response.status == 200
+        task_id = (await response.json())["task_id"]
+        assert activated == ([] if start_paused else [task_id])
+        async with database.session() as session:
+            stored = await session.get(RelayTask, task_id)
+            assert stored.normalized_start_message_id == 10
+            assert stored.normalized_end_message_id == 100
+            assert stored.history_end_message_id == 99
+            assert stored.paused is start_paused
+            if start_paused:
+                assert stored.status == TaskStatus.PAUSED
+        if start_paused:
+            resumed = await client.post(
+                f"/admin/api/tasks/{task_id}/resume", json={}, headers=headers
+            )
+            assert resumed.status == 200
+            async with database.session() as session:
+                stored = await session.get(RelayTask, task_id)
+                assert stored.paused is False
+                assert stored.normalized_start_message_id == 10
+        payload["target_id"] = "-101"
+        assert (
+            await client.post("/admin/api/management/tasks", json=payload, headers=headers)
+        ).status == 400
+        payload["start_paused"] = "false"
+        response = await client.post("/admin/api/management/tasks", json=payload, headers=headers)
+        assert response.status == 400
+        assert "布尔值" in (await response.json())["error"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_web_logo_rule_creation_and_deletion_remove_owned_template(
+    database, tmp_path
+) -> None:
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    task = await create_task(database)
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="TEST_TOKEN",
+        database_url="sqlite://",
+        logo_template_dir=tmp_path / "logos",
+    )
+    client = await client_for(database, settings=settings)
+    try:
+        await login(client)
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        base = f"/admin/api/management/tasks/{task.id}"
+        raw = BytesIO()
+        Image.new("RGB", (32, 32), "white").save(raw, format="PNG")
+        response = await client.post(
+            base + "/image-rules",
+            json={
+                "detector": "logo",
+                "pattern": "own",
+                "template": base64.b64encode(raw.getvalue()).decode(),
+            },
+            headers=headers,
+        )
+        assert response.status == 200
+        async with database.session() as session:
+            rule = await session.scalar(select(DetectorRule).where(DetectorRule.task_id == task.id))
+            rule_id = rule.id
+            from pathlib import Path
+
+            path = Path(rule.options["template_path"])
+        assert await asyncio.to_thread(path.is_file)
+        response = await client.post(
+            base + "/image-rules", json={"id": rule_id, "action": "delete"}, headers=headers
+        )
+        assert response.status == 200 and not await asyncio.to_thread(path.exists)
+        async with database.session() as session:
+            assert await session.get(DetectorRule, rule_id) is None
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("template_kind", ["outside", "other_task", "shared"])
+async def test_web_logo_deletion_preserves_unowned_or_shared_files(
+    database, tmp_path, template_kind
+) -> None:
+    task = await create_task(database)
+    root = tmp_path / "logos"
+    directory = root / str(task.id)
+    directory.mkdir(parents=True)
+    path = directory / "shared.png"
+    if template_kind == "outside":
+        path = tmp_path / "unrelated.png"
+    elif template_kind == "other_task":
+        path = root / "another-task" / "unrelated.png"
+        path.parent.mkdir()
+    path.write_bytes(b"preserve this file")
+    async with database.session() as session:
+        rule = DetectorRule(
+            task_id=task.id, detector="logo", pattern="delete", options={"template_path": str(path)}
+        )
+        session.add(rule)
+        await session.flush()
+        rule_id = rule.id
+        if template_kind == "shared":
+            session.add(
+                DetectorRule(
+                    task_id=task.id,
+                    detector="logo",
+                    pattern="keep",
+                    options={"template_path": str(path)},
+                )
+            )
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="TEST_TOKEN",
+        database_url="sqlite://",
+        logo_template_dir=root,
+    )
+    client = await client_for(database, settings=settings)
+    try:
+        await login(client)
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        response = await client.post(
+            f"/admin/api/management/tasks/{task.id}/image-rules",
+            json={"id": rule_id, "action": "delete"},
+            headers=headers,
+        )
+        assert response.status == 200 and path.read_bytes() == b"preserve this file"
+        async with database.session() as session:
+            assert await session.get(DetectorRule, rule_id) is None
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_web_mode_switch_discards_only_unsent_pre_switch_content(database) -> None:
+    from relay.pacing import IMMEDIATE_PACING, ORIGINAL_PACING, pacing_payload
+
+    class Gateway:
+        async def latest_message_id(self, chat_id):
+            return 99
+
+        async def expand_album_boundary(self, chat_id, message_id):
+            return 98, 100
+
+    task = await create_task(database)
+    async with database.session() as session:
+        session.add(
+            RelayBatch(
+                task_id=task.id,
+                source_chat_id=task.source_chat_id,
+                batch_key="old",
+                source_first_message_id=5,
+                source_last_message_id=5,
+                source_time=datetime.now(UTC),
+                member_message_ids=[5],
+                payload=[],
+                phase=BatchPhase.BACKFILL,
+                status=BatchStatus.QUEUED,
+                operation_key="old",
+            )
+        )
+    client = await client_for(database, gateway=Gateway())
+    try:
+        await login(client)
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        response = await client.post(
+            f"/admin/api/management/tasks/{task.id}/settings",
+            json={
+                "mode": "live_only",
+                "history": pacing_payload(ORIGINAL_PACING),
+                "live": pacing_payload(IMMEDIATE_PACING),
+            },
+            headers=headers,
+        )
+        assert response.status == 200
+        async with database.session() as session:
+            stored = await session.get(RelayTask, task.id)
+            assert stored.latest_processed_message_id == stored.delivery_cursor == 100
+            assert stored.normalized_end_message_id == 100 and stored.paused is False
+            rows = list(
+                await session.scalars(
+                    select(RelayBatch)
+                    .where(RelayBatch.task_id == task.id)
+                    .order_by(RelayBatch.source_first_message_id)
+                )
+            )
+            assert rows[0].status is BatchStatus.SUCCESS
+            assert rows[1].status is BatchStatus.SKIPPED
+            assert rows[1].error_code == "MODE_SWITCH_LIVE_ONLY"
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
@@ -349,7 +791,7 @@ async def test_admin_login_protects_dashboard_and_sets_security_headers(database
         await login(client)
         dashboard = await client.get("/admin/")
         assert dashboard.status == 200
-        assert "搬运系统总览" in await dashboard.text()
+        assert "telegram" in (await dashboard.text()).lower()
         assert dashboard.headers["X-Frame-Options"] == "DENY"
         assert "frame-ancestors 'none'" in dashboard.headers["Content-Security-Policy"]
 
@@ -376,12 +818,7 @@ async def test_account_center_shows_health_and_validates_toggle(database) -> Non
         page = await client.get("/admin/accounts")
         body = await page.text()
         assert page.status == 200
-        assert "冻结" in body and "Premium 到期日" in body
-        assert "部署推荐" in body
-        assert "2 核 / 4 GB / 20 GB SSD" in body
-        assert "香港、新加坡或日本" in body
-        assert "账号手机号地区不必与服务器地区一致" in body
-        assert "const esc=" in body
+        assert TOKEN not in body
 
         response = await client.get("/admin/api/accounts")
         account = (await response.json())["accounts"][0]
@@ -453,6 +890,86 @@ async def test_admin_overview_returns_task_and_batch_metrics(database) -> None:
         assert payload["summary"]["successful_batches"] == 1
         assert payload["tasks"][0]["id"] == task.id
         assert payload["tasks"][0]["source"] == "来源频道"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("premium_result", ["timeout", "failure", True, False])
+async def test_overview_returns_local_data_when_optional_premium_probe_stalls_or_fails(
+    database, monkeypatch, premium_result
+) -> None:
+    task = await create_task(database)
+    monkeypatch.setattr(admin_web_module, "OVERVIEW_PREMIUM_TIMEOUT_SECONDS", 0.02)
+    cancelled = False
+
+    async def premium():
+        nonlocal cancelled
+        if premium_result == "timeout":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+        if premium_result == "failure":
+            raise RuntimeError("Telegram metadata unavailable")
+        return premium_result
+
+    client = await client_for(
+        database, gateway=SimpleNamespace(has_reader=True, account_is_premium=premium)
+    )
+    try:
+        await login(client)
+        response = await asyncio.wait_for(client.get("/admin/api/overview"), timeout=1.0)
+        assert response.status == 200
+        payload = await response.json()
+        assert payload["tasks"][0]["id"] == task.id
+        assert payload["summary"]["tasks"] == 1
+        assert payload["onboarding"]["account_ready"] is True
+        expected = premium_result if isinstance(premium_result, bool) else None
+        assert payload["summary"]["telegram_premium"] is expected
+        assert cancelled is (premium_result == "timeout")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_overview_localizes_old_audit_issues_and_keeps_raw_evidence(database) -> None:
+    task = await create_task(database)
+    issue = {
+        "code": "SOURCE_MESSAGES_NOT_QUEUED",
+        "severity": "failed",
+        "detail": "missing=[140]",
+        "batch_id": None,
+    }
+    async with database.session() as session:
+        session.add(
+            RelayAuditRun(
+                task_id=task.id,
+                scope=AuditScope.FINAL,
+                status=AuditStatus.FAILED,
+                checked_batches=44,
+                checked_messages=51,
+                issues=[issue],
+                metrics={},
+                completed_at=datetime.now(UTC),
+            )
+        )
+    client = await client_for(database)
+    try:
+        await login(client)
+        response = await client.get("/admin/api/overview")
+        assert response.status == 200
+        audit = (await response.json())["audits"][0]
+        assert audit["status"] == "failed" and audit["status_label"] == "未通过"
+        assert audit["scope_label"] == "历史完成总核对"
+        display = audit["issue_details"][0]
+        assert {key: display[key] for key in issue} == issue
+        assert display["code_label"] == "未进入搬运队列的来源帖子"
+        assert display["detail_label"] == "未找到的帖子编号：[140]"
+        async with database.session() as session:
+            stored = await session.scalar(select(RelayAuditRun))
+            assert stored is not None and stored.issues == [issue]
     finally:
         await client.close()
 
@@ -585,9 +1102,7 @@ async def test_operator_page_and_apis_require_authentication(database) -> None:
         page = await client.get("/admin/tools")
         body = await page.text()
         assert page.status == 200
-        assert all(label in body for label in ("配置检查向导", "运行健康中心", "文字替换预览"))
         assert TOKEN not in body
-        assert 'role="tabpanel"' in body
         rejected = await client.post("/admin/api/operations/preview", json={"task_id": 1})
         assert rejected.status == 403
         rejected = await client.post("/admin/api/operations/setup/refresh", json={})
@@ -626,7 +1141,7 @@ async def test_health_counts_scheduled_head_and_pagination(database) -> None:
         response = await client.get("/admin/api/operations/health?limit=1")
         data = await response.json()
         assert response.status == 200
-        assert data["summary"] == {"pending": 2, "blocked": 0, "successful": 1}
+        assert data["summary"] == {"pending": 2, "blocked": 0, "successful": 1, "filtered": 0}
         assert data["tasks"][0]["state"] == "scheduled"
         assert data["tasks"][0]["wait_seconds"] > 86000
         assert data["has_more"] is False

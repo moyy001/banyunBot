@@ -70,3 +70,4 @@ Telethon `ParticipantPermissions` 直接暴露 `post_messages`，旧逻辑错误
 ## 5. 仍需部署现场完成的外部验收
 
 代码测试不持有用户的 Telegram API 凭据，也不替代 Telegram 服务器端行为。上线前应在专用测试频道完成：真实 StringSession 授权、来源历史读取、目标发布权限、单媒体/文件/相册发送、目标消息无 forward 头、断网与真实 FloodWait、Bot 提醒频道权限、OCR/Logo 阈值校准。步骤已列在部署教程的验收章节。
+

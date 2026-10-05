@@ -9,6 +9,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     Enum,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -46,7 +47,8 @@ def enum_values(enum_class: type) -> Enum:
 
 
 class Base(DeclarativeBase):
-    pass
+    # Keep the schema aligned with existing Float migrations across SQLAlchemy versions.
+    type_annotation_map = {float: Float}
 
 
 class TimestampMixin:
@@ -56,6 +58,20 @@ class TimestampMixin:
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+class ChannelCatalogEntry(TimestampMixin, Base):
+    __tablename__ = "channel_catalog_entries"
+    __table_args__ = (
+        UniqueConstraint("kind", "chat_id", name="uq_channel_catalog_kind_chat"),
+        CheckConstraint("kind IN ('source', 'receiver')", name="ck_channel_catalog_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(12), nullable=False, index=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    username: Mapped[str | None] = mapped_column(String(64))
 
 
 class RelayTask(TimestampMixin, Base):
@@ -166,6 +182,31 @@ class TextRule(TimestampMixin, Base):
     task: Mapped[RelayTask] = relationship(back_populates="rules")
 
 
+class TaskContentSetting(TimestampMixin, Base):
+    __tablename__ = "task_content_settings"
+    __table_args__ = (
+        CheckConstraint(
+            "filter_mode IN ('off', 'block', 'trigger')", name="ck_content_filter_mode"
+        ),
+    )
+
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    filter_mode: Mapped[str] = mapped_column(String(16), default="off", nullable=False)
+    blocked_words: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    trigger_words: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    ignore_case: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    block_links: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    remove_mentions: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    line_rules: Mapped[list[dict[str, object]]] = mapped_column(JSON, default=list, nullable=False)
+    suffix_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    suffix_entities: Mapped[list[dict[str, object]]] = mapped_column(
+        JSON, default=list, nullable=False
+    )
+    suffix_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
 class DetectorRule(TimestampMixin, Base):
     __tablename__ = "detector_rules"
     __table_args__ = (UniqueConstraint("task_id", "detector", "pattern", name="uq_detector_rule"),)
@@ -204,7 +245,7 @@ class NotificationSetting(TimestampMixin, Base):
         Boolean, default=True, server_default="true", nullable=False
     )
     notify_live_discovered: Mapped[bool] = mapped_column(
-        Boolean, default=True, server_default="true", nullable=False
+        Boolean, default=False, server_default="false", nullable=False
     )
     notify_live_delivered: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="true", nullable=False
@@ -218,6 +259,47 @@ class NotificationSetting(TimestampMixin, Base):
     history_digest_every: Mapped[int] = mapped_column(
         Integer, default=20, server_default="20", nullable=False
     )
+
+
+class NotificationProgress(Base):
+    """One editable relay progress message per task and Telegram destination."""
+
+    __tablename__ = "notification_progress"
+
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    destination_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    # Zero denotes a private chat / non-topic destination; composite keys cannot be NULL.
+    message_thread_id: Mapped[int] = mapped_column(Integer, primary_key=True, default=0)
+    message_id: Mapped[int | None] = mapped_column(Integer)
+    desired_text: Mapped[str] = mapped_column(Text, nullable=False)
+    event: Mapped[str | None] = mapped_column(String(32))
+    rendered_text: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retry_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class HistoryFinalization(Base):
+    """Durable history readback work, independent of relay runtime lifetime."""
+
+    __tablename__ = "history_finalizations"
+
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    end_message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(String(100))
 
 
 class ProcessingItem(TimestampMixin, Base):
@@ -268,6 +350,8 @@ class RelayBatch(TimestampMixin, Base):
     source_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     member_message_ids: Mapped[list[int]] = mapped_column(JSON, nullable=False)
     payload: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False)
+    delivered_payload: Mapped[list[dict[str, object]] | None] = mapped_column(JSON)
+    filter_reason: Mapped[str | None] = mapped_column(String(500))
     phase: Mapped[BatchPhase] = mapped_column(enum_values(BatchPhase), nullable=False)
     status: Mapped[BatchStatus] = mapped_column(
         enum_values(BatchStatus), default=BatchStatus.QUEUED, nullable=False
@@ -399,3 +483,8 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+# Register extension tables for metadata.create_all and Alembic even when callers
+# only import Base. A module import also permits the extension to import this Base.
+import relay.authorization_models  # noqa: E402,F401

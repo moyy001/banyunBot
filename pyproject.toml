@@ -38,6 +38,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+relay = ["static/app/**/*", "static/app/*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 asyncio_mode = "auto"
@@ -58,3 +61,4 @@ packages = ["relay"]
 [[tool.mypy.overrides]]
 module = ["telethon", "telethon.*", "pytesseract", "pyzbar", "pyzbar.*", "regex"]
 ignore_missing_imports = true
+

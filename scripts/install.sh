@@ -202,3 +202,4 @@ if [[ "$LOGIN_IN_ADMIN" -eq 1 ]]; then
 else
   printf '\n现在私聊管理 Bot，发送 /start。\n'
 fi
+

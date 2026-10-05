@@ -17,6 +17,26 @@ from relay.supervisor import RelaySupervisor, TaskRuntime
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
+def test_random_zero_maximum_is_not_an_unlimited_upper_bound() -> None:
+    with pytest.raises(ValueError, match="最大等待不能小于最小等待"):
+        HistoryPacing(
+            HistoryPacingMode.RANDOM_INTERVAL, min_delay_seconds=10, max_delay_seconds=0
+        ).validated()
+    assert (
+        HistoryPacing(HistoryPacingMode.RANDOM_INTERVAL, min_delay_seconds=0, max_delay_seconds=0)
+        .validated()
+        .max_delay_seconds
+        == 0
+    )
+    unlimited = HistoryPacing(
+        HistoryPacingMode.SOURCE_INTERVAL,
+        speed_factor=1,
+        min_delay_seconds=10,
+        max_delay_seconds=0,
+    )
+    assert calculate_history_delay(unlimited, NOW, NOW + timedelta(hours=1)) == 3600
+
+
 def test_source_interval_uses_adjacent_message_timestamps() -> None:
     assert calculate_history_delay(SMART_PACING, NOW, NOW + timedelta(minutes=10)) == 10
 

@@ -868,3 +868,4 @@ telegram-channel-relay/
 6. 接 daily stats、日志清理、备份导入导出 UI。
 7. 扩充 PostgreSQL/Testcontainers 和 Telegram 沙盒集成测试。
 8. 完成 soak test 后再接真实生产频道。
+

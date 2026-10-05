@@ -73,3 +73,4 @@ docker compose exec app alembic downgrade 0004
 ```
 
 源码和数据库回退应在停服、完成备份后按同一维护窗口执行。
+

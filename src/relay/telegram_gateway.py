@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -7,16 +8,26 @@ from datetime import UTC
 from io import BytesIO
 from pathlib import Path
 from typing import Protocol, cast
+from urllib.parse import parse_qs, urlparse
 
 from telethon import TelegramClient, events, utils
-from telethon.errors import FloodWaitError
+from telethon.errors import (
+    ChannelPrivateError,
+    FloodWaitError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
+    InviteRequestSentError,
+    UserAlreadyParticipantError,
+)
 from telethon.sessions import StringSession
 from telethon.tl import types as tl_types
 from telethon.tl.custom import Message
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 from telethon.tl.types import PeerChannel
 
 from relay.config import Settings
-from relay.contracts import ChatAccess, FloodWait, ResolvedMessageLink
+from relay.contracts import ChatAccess, FloodWait, ResolvedChannel, ResolvedMessageLink
 from relay.domain import MediaRef, MessageBatch, SourceMessage, TextEntity
 
 _MESSAGE_LINK = re.compile(
@@ -76,6 +87,98 @@ class TelethonGateway:
         premium = bool(getattr(me, "premium", False))
         self._premium_cache = (now, premium)
         return premium
+
+    @staticmethod
+    def _channel_reference(ref: str) -> tuple[str | int | PeerChannel | None, str | None]:
+        text = ref.strip()
+        if re.fullmatch(r"-?\d+", text):
+            number = int(text)
+            if number == 0:
+                raise ValueError("频道 ID 不能为 0")
+            return number if number < 0 else PeerChannel(number), None
+        if text.startswith("@"):
+            text = text[1:]
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", text):
+            return text, None
+        if text.startswith(("t.me/", "telegram.me/", "www.t.me/")):
+            text = "https://" + text
+        parsed = urlparse(text)
+        invite: str | None
+        if parsed.scheme == "tg" and parsed.netloc == "join":
+            invite = parse_qs(parsed.query).get("invite", [""])[0]
+            if re.fullmatch(r"[A-Za-z0-9_-]+", invite):
+                return None, invite
+        if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+            "t.me",
+            "www.t.me",
+            "telegram.me",
+            "www.telegram.me",
+        }:
+            raise ValueError("请发送 @频道用户名、t.me 频道链接、频道 ID 或邀请链接")
+        if parsed.username or parsed.password:
+            raise ValueError("频道链接格式不正确")
+        path = parsed.path.strip("/")
+        invite = (
+            path[1:] if path.startswith("+") else path[9:] if path.startswith("joinchat/") else None
+        )
+        if invite is not None:
+            if re.fullmatch(r"[A-Za-z0-9_-]+", invite):
+                return None, invite
+            raise ValueError("频道邀请链接格式不正确")
+        pieces = path.split("/")
+        if pieces[0] == "c" and len(pieces) in {2, 3} and pieces[1].isdigit():
+            if len(pieces) == 3 and not pieces[2].isdigit():
+                raise ValueError("频道链接格式不正确")
+            return PeerChannel(int(pieces[1])), None
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", pieces[0]) and (
+            len(pieces) == 1 or len(pieces) == 2 and pieces[1].isdigit()
+        ):
+            return pieces[0], None
+        raise ValueError("频道链接格式不正确")
+
+    async def resolve_channel(self, ref: str, *, join: bool = True) -> ResolvedChannel:
+        """Resolve an explicitly supplied channel and join it before registration."""
+        entity_ref, invite = self._channel_reference(ref)
+        try:
+            if invite is not None:
+                checked = await self.client(CheckChatInviteRequest(invite))
+                if isinstance(checked, tl_types.ChatInviteAlready):
+                    entity = checked.chat
+                elif join:
+                    result = await self.client(ImportChatInviteRequest(invite))
+                    channels = [chat for chat in result.chats if isinstance(chat, tl_types.Channel)]
+                    if not channels:
+                        raise ValueError("邀请未返回可读取频道，可能还需要管理员审批")
+                    entity = channels[0]
+                else:
+                    raise ValueError("搬运账号尚未加入这个私有频道")
+            else:
+                entity = await self.client.get_entity(entity_ref)
+                if not isinstance(entity, tl_types.Channel):
+                    raise ValueError("请添加频道或超级群，不能使用普通用户或机器人账号")
+                if join:
+                    try:
+                        await self.client(JoinChannelRequest(entity))
+                    except UserAlreadyParticipantError:
+                        pass
+            if not isinstance(entity, tl_types.Channel):
+                raise ValueError("此邀请不是频道或超级群")
+            # Confirm actual history access; approval requests and inaccessible cached peers
+            # must not be reported as a successfully added channel.
+            await self.client.get_messages(entity, limit=1)
+            return ResolvedChannel(
+                chat_id=utils.get_peer_id(entity),
+                title=entity.title,
+                username=entity.username,
+            )
+        except InviteRequestSentError as exc:
+            raise ValueError("已提交加入申请，等待频道管理员审批后再添加；目前尚未加入") from exc
+        except (InviteHashExpiredError, InviteHashInvalidError) as exc:
+            raise ValueError("频道邀请链接无效或已过期，请重新取得有效邀请") from exc
+        except ChannelPrivateError as exc:
+            raise ValueError("搬运账号无法访问该私有频道，请提供有效邀请或先加入频道") from exc
+        except FloodWaitError as exc:
+            raise FloodWait(exc.seconds) from exc
 
     async def resolve_message_link(self, link: str) -> ResolvedMessageLink:
         match = _MESSAGE_LINK.fullmatch(link.strip())
@@ -263,6 +366,8 @@ class TelethonGateway:
     async def read_media_bytes(self, message: SourceMessage) -> bytes:
         if message.media is None:
             return b""
+        if message.media.kind == "snapshot":
+            return await asyncio.to_thread(Path(str(message.media.value)).read_bytes)
         raw: Message = message.media.value
         buffer = BytesIO()
         await self.client.download_media(raw, file=buffer)
@@ -333,10 +438,14 @@ class TelethonGateway:
                         media_value,
                         caption=message.text or "",
                         formatting_entities=entities or None,
+                        mime_type=message.media.mime_type,
                         attributes=attributes or None,
                         voice_note=voice_note,
                         video_note=video_note,
-                        force_document=is_sticker,
+                        # PNG stickers must avoid the photo upload path. For other sticker
+                        # formats force_document sets Telegram's force_file flag, which
+                        # requests an ordinary document instead of preserving the sticker.
+                        force_document=is_sticker and utils.is_image(media_value),
                     )
                 return [int(sent.id)]
 
@@ -368,7 +477,9 @@ class TelethonGateway:
         """Install one global NewMessage handler; the supervisor routes events by source chat id."""
         self._live_handler = callback
 
-        @self.client.on(events.NewMessage(incoming=True))  # type: ignore[untyped-decorator]
+        # Channel posts authored by the reader account are outgoing updates too. The
+        # supervisor selects registered source chat IDs and rejects cyclic bindings.
+        @self.client.on(events.NewMessage())  # type: ignore[untyped-decorator]
         async def on_new_message(event: events.NewMessage.Event) -> None:
             converted = self._convert(event.message, event.chat_id)
             await callback(converted)
@@ -453,6 +564,9 @@ class TelethonGateway:
             values: dict[str, object] = {"kind": name}
             if name == "DocumentAttributeFilename":
                 values["file_name"] = str(getattr(attribute, "file_name", ""))
+            elif name == "DocumentAttributeImageSize":
+                values["w"] = int(getattr(attribute, "w", 0))
+                values["h"] = int(getattr(attribute, "h", 0))
             elif name == "DocumentAttributeAudio":
                 for key in ("duration", "voice", "title", "performer"):
                     value = getattr(attribute, key, None)
@@ -486,6 +600,13 @@ class TelethonGateway:
             if kind == "DocumentAttributeFilename":
                 result.append(
                     tl_types.DocumentAttributeFilename(str(item.get("file_name", "file")))
+                )
+            elif kind == "DocumentAttributeImageSize":
+                result.append(
+                    tl_types.DocumentAttributeImageSize(
+                        w=int(str(item.get("w", 0))),
+                        h=int(str(item.get("h", 0))),
+                    )
                 )
             elif kind == "DocumentAttributeAnimated":
                 result.append(tl_types.DocumentAttributeAnimated())

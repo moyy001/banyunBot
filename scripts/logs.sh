@@ -5,3 +5,4 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$SCRIPT_DIR/lib.sh"
 require_project
 compose logs -f --tail=200 app
+

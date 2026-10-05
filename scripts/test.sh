@@ -18,3 +18,4 @@ if command -v shellcheck >/dev/null 2>&1; then
 fi
 
 printf '全部代码门禁通过。\n'
+

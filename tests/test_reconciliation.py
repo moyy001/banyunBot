@@ -19,7 +19,7 @@ from relay.domain import (
     TaskStatus,
     TextEntity,
 )
-from relay.models import Base, RelayAuditRun, RelayBatch, RelayTask
+from relay.models import AuditLog, Base, RelayAuditRun, RelayBatch, RelayTask
 from relay.queueing import serialize_message
 from relay.reconciliation import RelayReconciler
 
@@ -379,3 +379,153 @@ async def test_final_reconciliation_detects_missing_custom_emoji(database) -> No
 
     assert report.status is AuditStatus.FAILED
     assert "CUSTOM_EMOJI_COUNT_MISMATCH" in {item.code for item in report.issues}
+
+
+@pytest.mark.asyncio
+async def test_declared_live_only_exclusion_does_not_hide_undeclared_loss(database) -> None:
+    task = await create_task(database)
+    source = [text_message(-1001, item, NOW) for item in [1, 2, 3]]
+    first = batch_row(task.id, [source[0]], [101])
+    await save_rows(database, first)
+    async with database.session() as session:
+        session.add(
+            AuditLog(
+                admin_user_id=0,
+                action="relay.live_only_boundary",
+                object_type="relay_task",
+                object_id=str(task.id),
+                after={"excluded_start": 2, "excluded_end": 2},
+            )
+        )
+        # A different task's exclusion must never hide this task's missing post 3.
+        session.add(
+            AuditLog(
+                admin_user_id=0,
+                action="relay.live_only_boundary",
+                object_type="relay_task",
+                object_id="999",
+                after={"excluded_start": 3, "excluded_end": 3},
+            )
+        )
+    report = await RelayReconciler(
+        database, AuditGateway(source, [text_message(-2001, 101, NOW)])
+    ).audit_task(task.id, end_message_id=3)
+    missing = [issue for issue in report.issues if issue.code == "SOURCE_MESSAGES_NOT_QUEUED"]
+    assert report.status is AuditStatus.FAILED
+    assert len(missing) == 1 and missing[0].detail == "missing=[3]"
+    assert report.metrics["intentionally_excluded_messages"] == 1
+
+
+@pytest.mark.asyncio
+async def test_declared_exclusion_includes_complete_ignored_album(database) -> None:
+    task = await create_task(database)
+    source = [SourceMessage(-1001, item, NOW, text="old album", grouped_id=77) for item in [1, 2]]
+    async with database.session() as session:
+        session.add(
+            AuditLog(
+                admin_user_id=0,
+                action="relay.live_only_boundary",
+                object_type="relay_task",
+                object_id=str(task.id),
+                after={"excluded_start": 1, "excluded_end": 2},
+            )
+        )
+    report = await RelayReconciler(database, AuditGateway(source, [])).audit_task(
+        task.id, end_message_id=2
+    )
+    assert report.status is AuditStatus.PASSED
+    assert report.metrics["intentionally_excluded_messages"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason,expected",
+    [
+        ("MODE_SWITCH_LIVE_ONLY", AuditStatus.PASSED),
+        ("LIVE_ONLY_BOUNDARY", AuditStatus.PASSED),
+        ("MANUAL_SKIP", AuditStatus.WARNING),
+    ],
+)
+async def test_mode_boundary_skips_are_distinct_from_manual_skips(
+    database, reason, expected
+) -> None:
+    task = await create_task(database)
+    message = text_message(-1001, 1, NOW)
+    row = batch_row(task.id, [message], [])
+    row.status = BatchStatus.SKIPPED
+    row.error_code = reason
+    await save_rows(database, row)
+    reconciler = RelayReconciler(database, AuditGateway([message], []))
+    report = await reconciler.audit_task(task.id, end_message_id=1)
+    assert report.status is expected
+    if expected is AuditStatus.PASSED:
+        assert report.metrics["intentionally_skipped_batches"] == 1
+        assert (await reconciler.audit_batch(row.id)).status is AuditStatus.PASSED
+    else:
+        assert "SKIPPED_BATCHES_PRESENT" in {issue.code for issue in report.issues}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["inline", "task"])
+@pytest.mark.parametrize(
+    "scenario,status,code",
+    [
+        ("idle", AuditStatus.PASSED, None),
+        ("paused", AuditStatus.PASSED, None),
+        ("queued_stall", AuditStatus.WARNING, "TIME_INTERVAL_LATE"),
+        ("ingestion_stall", AuditStatus.WARNING, "TIME_INTERVAL_LATE"),
+        ("too_early", AuditStatus.FAILED, "TIME_INTERVAL_TOO_SHORT"),
+    ],
+)
+async def test_interval_audit_distinguishes_waiting_and_pauses_from_stalls(
+    database, scope, scenario, status, code
+) -> None:
+    task = await create_task(database)
+    delay = 1 if scenario == "too_early" else 314
+    source = [text_message(-1001, 1, NOW), text_message(-1001, 2, NOW + timedelta(seconds=delay))]
+    if scenario == "ingestion_stall":
+        source[1] = text_message(-1001, 2, NOW + timedelta(seconds=1))
+    targets = [
+        text_message(-2001, 101, NOW),
+        text_message(-2001, 102, NOW + timedelta(seconds=delay)),
+    ]
+    first = batch_row(task.id, [source[0]], [101])
+    second = batch_row(task.id, [source[1]], [102], planned_delay=6)
+    first.completed_at = NOW
+    first.created_at = NOW - timedelta(seconds=10)
+    second.created_at = (
+        NOW + timedelta(seconds=300)
+        if scenario in {"idle", "ingestion_stall"}
+        else NOW - timedelta(seconds=5)
+    )
+    second.sending_started_at = NOW + timedelta(seconds=delay)
+    second.completed_at = second.sending_started_at
+    await save_rows(database, first, second)
+    if scenario == "paused":
+        async with database.session() as session:
+            session.add(
+                AuditLog(
+                    admin_user_id=0,
+                    action="relay.task_paused",
+                    object_type="relay_task",
+                    object_id=str(task.id),
+                    created_at=NOW + timedelta(seconds=3),
+                )
+            )
+            session.add(
+                AuditLog(
+                    admin_user_id=0,
+                    action="relay.task_resumed",
+                    object_type="relay_task",
+                    object_id=str(task.id),
+                    created_at=NOW + timedelta(seconds=300),
+                )
+            )
+    reconciler = RelayReconciler(database, AuditGateway(source, targets))
+    report = (
+        await reconciler.audit_batch(second.id)
+        if scope == "inline"
+        else await reconciler.audit_task(task.id, end_message_id=2)
+    )
+    assert report.status is status
+    assert {issue.code for issue in report.issues} == ({code} if code else set())

@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import mimetypes
 import shutil
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
+from weakref import WeakValueDictionary
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from relay.authorization import settle_delivery
 from relay.contracts import TelegramGateway
 from relay.domain import (
     BatchPhase,
@@ -29,6 +32,7 @@ BLOCKING_BATCH_STATUSES = (
     BatchStatus.AMBIGUOUS,
     BatchStatus.UNSUPPORTED,
 )
+_snapshot_locks: WeakValueDictionary[tuple[Path, int], asyncio.Lock] = WeakValueDictionary()
 
 
 def batch_key(batch: MessageBatch) -> str:
@@ -143,6 +147,28 @@ async def materialize_batch(
     max_task_snapshot_bytes: int = 20 * 1024 * 1024 * 1024,
 ) -> MessageBatch:
     """Freeze text/entities/media at discovery so later source edits/deletes are irrelevant."""
+    # Live events and catch-up/gap scans can discover the same task concurrently. Protect
+    # both .part files and the task-wide disk budget while independent bindings stay parallel.
+    identity = (await asyncio.to_thread(snapshot_root.resolve), batch.task_id)
+    lock = _snapshot_locks.setdefault(identity, asyncio.Lock())
+    async with lock:
+        return await _materialize_batch_locked(
+            gateway,
+            batch,
+            snapshot_root,
+            max_media_bytes=max_media_bytes,
+            max_task_snapshot_bytes=max_task_snapshot_bytes,
+        )
+
+
+async def _materialize_batch_locked(
+    gateway: TelegramGateway,
+    batch: MessageBatch,
+    snapshot_root: Path,
+    *,
+    max_media_bytes: int,
+    max_task_snapshot_bytes: int,
+) -> MessageBatch:
     frozen: list[SourceMessage] = []
     key = batch_key(batch).replace(":", "-")
     task_root = snapshot_root / str(batch.task_id)
@@ -159,17 +185,19 @@ async def materialize_batch(
         destination.mkdir(parents=True, exist_ok=True)
         suffix = mimetypes.guess_extension(message.media.mime_type or "") or ".bin"
         path = destination / f"{message.message_id}{suffix}"
-        expected = message.media.size_bytes
-        if expected is not None and expected > max_media_bytes:
-            raise ValueError(f"media {message.message_id} exceeds MAX_MEDIA_BYTES")
-        if expected is not None and current_task_bytes + expected > max_task_snapshot_bytes:
-            raise ValueError(f"task {batch.task_id} exceeds MAX_TASK_SNAPSHOT_BYTES")
-        if (
-            expected is not None
-            and shutil.disk_usage(snapshot_root).free < expected + 64 * 1024 * 1024
-        ):
-            raise OSError("insufficient free disk space for media snapshot")
         if not path.exists():
+            # Existing snapshots already occupy current_task_bytes. Reusing a frozen
+            # member needs no new space and must not depend on later source edits.
+            expected = message.media.size_bytes
+            if expected is not None and expected > max_media_bytes:
+                raise ValueError(f"media {message.message_id} exceeds MAX_MEDIA_BYTES")
+            if expected is not None and current_task_bytes + expected > max_task_snapshot_bytes:
+                raise ValueError(f"task {batch.task_id} exceeds MAX_TASK_SNAPSHOT_BYTES")
+            if (
+                expected is not None
+                and shutil.disk_usage(snapshot_root).free < expected + 64 * 1024 * 1024
+            ):
+                raise OSError("insufficient free disk space for media snapshot")
             downloader = getattr(gateway, "download_media_to", None)
             if downloader is not None:
                 size = int(await downloader(message, path, max_media_bytes))
@@ -313,13 +341,18 @@ class BatchQueueRepository:
         await self.session.flush()
         return operation
 
-    async def mark_success(self, row: RelayBatch, target_ids: list[int]) -> None:
+    async def mark_success(
+        self, row: RelayBatch, target_ids: list[int], *, delivered_batch: MessageBatch | None = None
+    ) -> None:
         now = datetime.now(UTC)
+        await settle_delivery(self.session, row.task_id, row.batch_key, success=True, now=now)
         row.status = BatchStatus.SUCCESS
         row.target_message_ids = target_ids
         row.completed_at = now
         row.error_code = None
         row.error_detail = None
+        if delivered_batch is not None:
+            row.delivered_payload = [serialize_message(item) for item in delivered_batch.messages]
         operation = await self.session.scalar(
             select(DeliveryOperation).where(DeliveryOperation.batch_id == row.id)
         )
@@ -338,6 +371,36 @@ class BatchQueueRepository:
             task.last_delivery_succeeded_at = now
             task.blocked_batch_id = None
 
+    async def mark_filtered(self, row: RelayBatch, reason: str) -> None:
+        """A normal content decision advances discovery without a delivery or failure count."""
+        row.status = BatchStatus.SKIPPED
+        await settle_delivery(self.session, row.task_id, row.batch_key, success=False)
+        row.filter_reason = reason[:500]
+        row.error_code = None
+        row.error_detail = None
+        row.target_message_ids = []
+        row.completed_at = datetime.now(UTC)
+        task = await self.session.get(RelayTask, row.task_id)
+        if task is not None:
+            task.delivery_cursor = max(task.delivery_cursor or 0, row.source_last_message_id)
+            task.latest_processed_message_id = task.delivery_cursor
+            task.blocked_batch_id = None
+            task.failure_count = await self.count_blocking(task.id)
+
+    async def count_filtered(self, task_id: int) -> int:
+        return int(
+            await self.session.scalar(
+                select(func.count())
+                .select_from(RelayBatch)
+                .where(
+                    RelayBatch.task_id == task_id,
+                    RelayBatch.status == BatchStatus.SKIPPED,
+                    RelayBatch.filter_reason.is_not(None),
+                )
+            )
+            or 0
+        )
+
     async def mark_failed(
         self,
         row: RelayBatch,
@@ -346,6 +409,9 @@ class BatchQueueRepository:
         detail: str,
         ambiguous: bool = False,
     ) -> None:
+        await settle_delivery(
+            self.session, row.task_id, row.batch_key, success=False, ambiguous=ambiguous
+        )
         row.status = BatchStatus.AMBIGUOUS if ambiguous else BatchStatus.FAILED
         row.error_code = code[:100]
         row.error_detail = detail[:8000]
@@ -362,34 +428,68 @@ class BatchQueueRepository:
             task.blocked_batch_id = row.id
             task.failure_count = await self.count_blocking(row.task_id)
 
-    async def retry(self, task_id: int, batch_id: int | None = None) -> int:
-        statement = (
-            update(RelayBatch)
-            .where(
-                RelayBatch.task_id == task_id,
-                RelayBatch.status.in_(BLOCKING_BATCH_STATUSES),
-            )
-            .values(
-                status=BatchStatus.QUEUED,
-                error_code=None,
-                error_detail=None,
-                sending_started_at=None,
-            )
+    async def retry(
+        self,
+        task_id: int,
+        batch_id: int | None = None,
+        *,
+        confirmed_not_delivered: bool = False,
+    ) -> int:
+        statement = select(RelayBatch).where(
+            RelayBatch.task_id == task_id,
+            RelayBatch.status.in_(BLOCKING_BATCH_STATUSES),
         )
         if batch_id is not None:
             statement = statement.where(RelayBatch.id == batch_id)
-        result = await self.session.execute(statement)
-        await self.session.execute(
-            update(RelayTask).where(RelayTask.id == task_id).values(blocked_batch_id=None)
-        )
-        return int(getattr(result, "rowcount", 0) or 0)
+        rows = list(await self.session.scalars(statement))
+        changed = 0
+        for row in rows:
+            if row.status == BatchStatus.AMBIGUOUS and not confirmed_not_delivered:
+                continue
+            state = await settle_delivery(
+                self.session,
+                task_id,
+                row.batch_key,
+                success=False,
+                confirmed_not_delivered=confirmed_not_delivered,
+            )
+            if state in {"success", "ambiguous"}:
+                continue
+            row.status = BatchStatus.QUEUED
+            row.error_code = row.error_detail = None
+            row.sending_started_at = None
+            changed += 1
+        await self.session.flush()
+        if not await self.count_blocking(task_id):
+            await self.session.execute(
+                update(RelayTask).where(RelayTask.id == task_id).values(blocked_batch_id=None)
+            )
+        return changed
 
-    async def skip(self, task_id: int, batch_id: int) -> bool:
+    async def skip(
+        self,
+        task_id: int,
+        batch_id: int,
+        *,
+        confirmed_received: bool = False,
+        confirmed_not_delivered: bool = False,
+    ) -> bool:
         row = await self.session.get(RelayBatch, batch_id)
         if row is None or row.task_id != task_id or row.status not in BLOCKING_BATCH_STATUSES:
             return False
+        await settle_delivery(
+            self.session,
+            task_id,
+            row.batch_key,
+            success=confirmed_received,
+            ambiguous=row.status == BatchStatus.AMBIGUOUS
+            and not confirmed_not_delivered
+            and not confirmed_received,
+            confirmed_not_delivered=confirmed_not_delivered,
+        )
         row.status = BatchStatus.SKIPPED
         row.completed_at = datetime.now(UTC)
+        await self.session.flush()
         task = await self.session.get(RelayTask, task_id)
         if task is not None:
             task.delivery_cursor = max(task.delivery_cursor or 0, row.source_last_message_id)

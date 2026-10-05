@@ -20,7 +20,9 @@ class HistoryPacing:
             raise ValueError("时间倍率必须大于 0")
         if self.min_delay_seconds < 0:
             raise ValueError("最小等待不能小于 0")
-        if self.max_delay_seconds != 0 and self.max_delay_seconds < self.min_delay_seconds:
+        if (
+            self.mode is HistoryPacingMode.RANDOM_INTERVAL or self.max_delay_seconds != 0
+        ) and self.max_delay_seconds < self.min_delay_seconds:
             raise ValueError("最大等待不能小于最小等待")
         if self.fixed_delay_seconds < 0:
             raise ValueError("固定等待不能小于 0")

@@ -20,11 +20,13 @@ from relay.domain import (
     BatchStatus,
     SourceMessage,
 )
-from relay.models import RelayAuditRun, RelayBatch, RelayTask
-from relay.queueing import row_to_batch
+from relay.models import AuditLog, RelayAuditRun, RelayBatch, RelayTask
+from relay.queueing import deserialize_message, row_to_batch
 from relay.rules import custom_emoji_signature
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from relay.notifier import BotNotifier
 
 log = structlog.get_logger()
@@ -71,8 +73,30 @@ class RelayReconciler:
                 .order_by(RelayBatch.source_first_message_id.desc(), RelayBatch.id.desc())
                 .limit(1)
             )
+            interruptions = await self._timing_interruptions(session, batch.task_id)
 
         issues: list[AuditIssue] = []
+        if batch.status is BatchStatus.SKIPPED and batch.error_code in {
+            "MODE_SWITCH_LIVE_ONLY",
+            "LIVE_ONLY_BOUNDARY",
+        }:
+            return self._report(
+                batch.task_id,
+                AuditScope.INLINE,
+                [],
+                1,
+                len(batch.member_message_ids),
+                {"intentionally_skipped_batches": 1},
+            )
+        if batch.status is BatchStatus.SKIPPED and batch.filter_reason:
+            return self._report(
+                batch.task_id,
+                AuditScope.INLINE,
+                [],
+                1,
+                len(batch.member_message_ids),
+                {"filtered_batches": 1, "filter_reason": batch.filter_reason},
+            )
         target_ids = [int(item) for item in (batch.target_message_ids or [])]
         source_ids = [int(item) for item in batch.member_message_ids]
         metrics: dict[str, object] = {
@@ -132,7 +156,11 @@ class RelayReconciler:
 
         by_id = {message.message_id: message for message in target_messages}
         ordered_target = [by_id[item] for item in target_ids if item in by_id]
-        expected = row_to_batch(batch).messages
+        expected = (
+            [deserialize_message(item) for item in batch.delivered_payload]
+            if batch.delivered_payload is not None
+            else row_to_batch(batch).messages
+        )
         if len(expected) == len(ordered_target):
             issues.extend(self._audit_custom_emoji(batch.id, expected, ordered_target, metrics))
             expected_media = [self._media_signature(message.media) for message in expected]
@@ -202,7 +230,11 @@ class RelayReconciler:
                         metrics["actual_delay_seconds"] = actual_delay
                         issues.extend(
                             self._interval_issues(
-                                expected_delay, actual_delay, batch.id, previous.id
+                                expected_delay,
+                                actual_delay,
+                                batch.id,
+                                previous.id,
+                                allow_late=self._check_lateness(previous, batch, interruptions),
                             )
                         )
 
@@ -255,6 +287,23 @@ class RelayReconciler:
                     .limit(self.max_messages + 1)
                 )
             )
+            boundary_logs = list(
+                await session.scalars(
+                    select(AuditLog).where(
+                        AuditLog.object_type == "relay_task",
+                        AuditLog.object_id == str(task_id),
+                        AuditLog.action == "relay.live_only_boundary",
+                    )
+                )
+            )
+            excluded_ranges = [
+                (cast(int, item.after["excluded_start"]), cast(int, item.after["excluded_end"]))
+                for item in boundary_logs
+                if item.after is not None
+                and type(item.after.get("excluded_start")) is int
+                and type(item.after.get("excluded_end")) is int
+            ]
+            interruptions = await self._timing_interruptions(session, task_id)
 
         issues: list[AuditIssue] = []
         if len(batches) > self.max_messages:
@@ -295,7 +344,12 @@ class RelayReconciler:
 
         source_ids = [message.message_id for message in source_messages]
         queued_ids = [int(item) for batch in batches for item in batch.member_message_ids]
-        missing_queue = sorted(set(source_ids) - set(queued_ids))
+        intentionally_excluded = {
+            item
+            for item in source_ids
+            if any(start <= item <= stop for start, stop in excluded_ranges)
+        }
+        missing_queue = sorted(set(source_ids) - set(queued_ids) - intentionally_excluded)
         extra_queue = sorted(set(queued_ids) - set(source_ids)) if source_messages else []
         duplicate_source = self._duplicates(queued_ids)
         if missing_queue:
@@ -325,8 +379,13 @@ class RelayReconciler:
 
         blocking = [batch.id for batch in batches if BatchStatus(batch.status) in _BLOCKING]
         skipped = [
-            batch.id for batch in batches if BatchStatus(batch.status) is BatchStatus.SKIPPED
+            batch.id
+            for batch in batches
+            if BatchStatus(batch.status) is BatchStatus.SKIPPED
+            and not batch.filter_reason
+            and batch.error_code not in {"MODE_SWITCH_LIVE_ONLY", "LIVE_ONLY_BOUNDARY"}
         ]
+        filtered = [batch for batch in batches if batch.filter_reason]
         if blocking:
             issues.append(
                 AuditIssue(
@@ -394,7 +453,7 @@ class RelayReconciler:
 
         source_groups: dict[int, list[int]] = {}
         for message in source_messages:
-            if message.grouped_id is not None:
+            if message.grouped_id is not None and message.message_id not in intentionally_excluded:
                 source_groups.setdefault(message.grouped_id, []).append(message.message_id)
         queued_groups = {
             int(batch.grouped_id): [int(item) for item in batch.member_message_ids]
@@ -416,7 +475,11 @@ class RelayReconciler:
         for batch in successful:
             current_ids = [int(item) for item in (batch.target_message_ids or [])]
             current_found = [by_target_id[item] for item in current_ids if item in by_target_id]
-            expected_messages = row_to_batch(batch).messages
+            expected_messages = (
+                [deserialize_message(item) for item in batch.delivered_payload]
+                if batch.delivered_payload is not None
+                else row_to_batch(batch).messages
+            )
             if len(expected_messages) != len(current_found):
                 # The missing-ID issue above contains the concrete target IDs.
                 continue
@@ -468,6 +531,7 @@ class RelayReconciler:
                         actual_delay,
                         current.id,
                         previous.id,
+                        allow_late=self._check_lateness(previous, current, interruptions),
                     )
                 )
 
@@ -483,8 +547,16 @@ class RelayReconciler:
             "target_messages_found": len(target_messages),
             "blocking_batches": len(blocking),
             "skipped_batches": len(skipped),
+            "filtered_batches": len(filtered),
+            "filtered_messages": sum(len(batch.member_message_ids) for batch in filtered),
             "inline_failed_batches": inline_failed,
             "inline_warning_batches": inline_warning,
+            "intentionally_excluded_messages": len(intentionally_excluded),
+            "intentionally_skipped_batches": sum(
+                BatchStatus(batch.status) is BatchStatus.SKIPPED
+                and batch.error_code in {"MODE_SWITCH_LIVE_ONLY", "LIVE_ONLY_BOUNDARY"}
+                for batch in batches
+            ),
         }
         report = self._report(
             task_id,
@@ -643,7 +715,12 @@ class RelayReconciler:
 
     @staticmethod
     def _interval_issues(
-        expected: float, actual: float, batch_id: int, previous_batch_id: int
+        expected: float,
+        actual: float,
+        batch_id: int,
+        previous_batch_id: int,
+        *,
+        allow_late: bool = True,
     ) -> list[AuditIssue]:
         if expected <= 0:
             return []
@@ -659,7 +736,7 @@ class RelayReconciler:
                     batch_id,
                 )
             ]
-        if actual > expected + late_tolerance:
+        if allow_late and actual > expected + late_tolerance:
             return [
                 AuditIssue(
                     "TIME_INTERVAL_LATE",
@@ -670,6 +747,54 @@ class RelayReconciler:
                 )
             ]
         return []
+
+    @staticmethod
+    def _was_unavailable(previous: RelayBatch, current: RelayBatch) -> bool:
+        if previous.completed_at is None or current.created_at is None:
+            return False
+        delay = float(current.planned_delay_seconds or 0)
+        elapsed = (
+            RelayReconciler._utc(current.created_at) - RelayReconciler._utc(previous.completed_at)
+        ).total_seconds()
+        source_gap = (
+            RelayReconciler._utc(current.source_time) - RelayReconciler._utc(previous.completed_at)
+        ).total_seconds()
+        tolerance = delay + max(10.0, delay * 0.25)
+        # Late ingestion of an already published post still deserves a warning.
+        return elapsed > tolerance and source_gap > tolerance
+
+    @staticmethod
+    def _utc(value: datetime) -> datetime:
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+    @classmethod
+    def _check_lateness(
+        cls, previous: RelayBatch, current: RelayBatch, interruptions: list[datetime]
+    ) -> bool:
+        if cls._was_unavailable(previous, current):
+            # A quiet source channel does not owe a new post every configured N seconds.
+            return False
+        if previous.completed_at is None:
+            return True
+        started = current.sending_started_at or current.completed_at
+        if started is None:
+            return True
+        return not any(
+            cls._utc(previous.completed_at) <= cls._utc(event) <= cls._utc(started)
+            for event in interruptions
+        )
+
+    @staticmethod
+    async def _timing_interruptions(session: AsyncSession, task_id: int) -> list[datetime]:
+        return list(
+            await session.scalars(
+                select(AuditLog.created_at).where(
+                    AuditLog.object_type == "relay_task",
+                    AuditLog.object_id == str(task_id),
+                    AuditLog.action.in_(["relay.task_paused", "relay.task_resumed"]),
+                )
+            )
+        )
 
     @staticmethod
     def _duplicates(values: list[int]) -> list[int]:
