@@ -39,7 +39,7 @@ class TaskOwnership(TimestampMixin, Base):
     __tablename__ = "task_ownerships"
 
     task_id: Mapped[int] = mapped_column(
-        ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
+        BigInteger, ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
     )
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
 
@@ -66,7 +66,7 @@ class DeliveryQuotaReservation(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     task_id: Mapped[int] = mapped_column(
-        ForeignKey("relay_tasks.id", ondelete="CASCADE"), nullable=False, index=True
+        BigInteger, ForeignKey("relay_tasks.id", ondelete="CASCADE"), nullable=False, index=True
     )
     delivery_key: Mapped[str] = mapped_column(String(160), nullable=False)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)

@@ -267,7 +267,7 @@ class NotificationProgress(Base):
     __tablename__ = "notification_progress"
 
     task_id: Mapped[int] = mapped_column(
-        ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
+        BigInteger, ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
     )
     destination_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     # Zero denotes a private chat / non-topic destination; composite keys cannot be NULL.
@@ -286,7 +286,7 @@ class HistoryFinalization(Base):
     __tablename__ = "history_finalizations"
 
     task_id: Mapped[int] = mapped_column(
-        ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
+        BigInteger, ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
     )
     end_message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
