@@ -1,6 +1,6 @@
 # Telegram 搬运项目详细部署与使用教程
 
-更新日期：2026-10-06。适用于本仓库当前扩展版：Python 搬运服务、Vue PureAdmin 后台、Telegram 管理 Bot、PostgreSQL 数据库。
+更新日期：2026-10-06。适用于本仓库 v0.8.0：Python 搬运服务、Vue PureAdmin 后台、Telegram 管理 Bot、PostgreSQL 数据库。
 
 本文按实际 `Dockerfile`、`compose.yaml`、安装脚本和当前页面编写。默认生产方案为 **一台 Linux VPS + Docker Compose + 一个 app 容器 + 一个 db 容器**。不需要另建一个前端项目，镜像会自动构建现有 Vue 后台。
 
@@ -104,6 +104,27 @@ sudo -i
 以下 VPS 示例均在 root 终端执行。
 
 ### 2.2 私有仓库：下载 ZIP 并上传
+
+推荐从 [Releases](https://github.com/moyy001/Tg-bot/releases/latest) 下载正式版本 `telegram-channel-relay-v0.8.0.zip`；旁边的 `SHA256SUMS` 可用于核对文件完整性。下面保留 `main` 分支 ZIP 的示例，适合测试最新源码。两者均包含 Docker 安装所需的前端源码。
+
+使用正式包时，上传和进入目录示例如下，后续安装步骤相同：
+
+```powershell
+scp "C:\Users\你的用户名\Downloads\telegram-channel-relay-v0.8.0.zip" root@VPS_IP:/root/
+```
+
+```bash
+apt-get update
+apt-get install -y unzip
+mkdir -p /root/Tg-bot-source-v0.8.0
+unzip -n /root/telegram-channel-relay-v0.8.0.zip -d /root/Tg-bot-source-v0.8.0
+cd /root/Tg-bot-source-v0.8.0/telegram-channel-relay-v0.8.0
+ls -a
+```
+
+若有自定义 SSH 端口，电脑上传时使用 `scp -P SSH_PORT`，具体写法见下面示例。
+
+**下载 main 源码的步骤：**
 
 1. 在自己电脑登录 GitHub，打开 [moyy001/Tg-bot](https://github.com/moyy001/Tg-bot)。
 2. 选择需要部署的分支，点击 **Code → Download ZIP**。默认分支为 `main`。

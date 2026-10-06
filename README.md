@@ -1,6 +1,8 @@
-# Telegram Channel Relay 0.7.2
+# Telegram Channel Relay 0.8.0
 
-基于 **MTProto 用户账号 + 管理 Bot** 的 Telegram 频道无来源搬运系统。当前版本为 **0.7.2**，默认运行形态是 Docker Compose、PostgreSQL 和单应用副本。
+基于 **MTProto 用户账号 + 管理 Bot** 的 Telegram 频道无来源搬运系统。当前版本为 **0.8.0**，默认运行形态是 Docker Compose、PostgreSQL 和单应用副本。
+
+正式版本下载：[GitHub Releases](https://github.com/moyy001/Tg-bot/releases/latest)。下载 `telegram-channel-relay-v0.8.0.zip`，包内包含源码、Vue 后台和完整中文部署教程；Docker 安装时自动构建后台资源。更新说明见 [v0.8.0 发布说明](docs/releases/v0.8.0.md)。
 
 当前扩展版采用 Vue PureAdmin 后台，按任务、账号、内容、通知、授权、Bot 和系统运维分类。Bot 命令菜单只显示 `/start`，日常操作使用常驻菜单和分类按钮，原有命令继续兼容。操作顺序为登录搬运账号 → 添加来源和接收频道 → 检查权限 → 选择单条独立绑定 → 开始转发。账号登录、验证码数字键盘、两步验证、账号启停和轮询、权限重检、按钮名称与顺序均可在 Bot 内完成，网页也可操作同一份数据。完整用法见 [Bot 命令与按钮操作说明](docs/BOT_COMMANDS_ZH.md)，后台来源与构建方法见 [前端说明](docs/frontend.md)。
 
