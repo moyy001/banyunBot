@@ -17,9 +17,20 @@ def test_complete_backup_and_restore_with_postgres_and_real_volumes(tmp_path) ->
     repository = Path(__file__).resolve().parents[1]
     project = tmp_path / "project"
     project.mkdir()
-    for name in ("src", "scripts", "migrations"):
-        shutil.copytree(repository / name, project / name)
-    for name in ("Dockerfile", "pyproject.toml", "requirements.lock", "README.md", "alembic.ini"):
+    for name in ("src", "scripts", "migrations", "frontend"):
+        shutil.copytree(
+            repository / name,
+            project / name,
+            ignore=shutil.ignore_patterns("node_modules", "dist", "__pycache__", "*.egg-info"),
+        )
+    for name in (
+        "Dockerfile",
+        ".dockerignore",
+        "pyproject.toml",
+        "requirements.lock",
+        "README.md",
+        "alembic.ini",
+    ):
         shutil.copy2(repository / name, project / name)
     compose = (repository / "compose.yaml").read_text()
     compose = compose.replace(
