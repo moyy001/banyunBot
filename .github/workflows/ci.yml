@@ -56,3 +56,46 @@ jobs:
           RELAY_DOCKER_TEST: "1"
         run: python -m pytest -q tests/test_backup_integration.py
 
+  release:
+    name: Publish verified version
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Package and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release version"; exit 1; }
+          tag="v$version"
+          notes="docs/releases/$tag.md"
+          if [[ ! -f "$notes" ]]; then
+            echo "No release notes for $tag; source update only."
+            exit 0
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag is already published; existing version remains unchanged."
+            exit 0
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "Tag $tag already exists without a release; inspect it before publishing."
+            exit 1
+          fi
+          mkdir -p dist
+          package="telegram-channel-relay-$tag.zip"
+          git archive --format=zip --prefix="telegram-channel-relay-$tag/" --output="dist/$package" "$GITHUB_SHA"
+          (cd dist && sha256sum "$package" > SHA256SUMS)
+          gh release create "$tag" "dist/$package" "dist/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$tag · Telegram 频道搬运" --notes-file "$notes"
+
