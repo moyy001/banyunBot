@@ -1,8 +1,8 @@
-# Telegram Channel Relay 0.8.0
+# Telegram Channel Relay 0.8.1
 
-基于 **MTProto 用户账号 + 管理 Bot** 的 Telegram 频道无来源搬运系统。当前版本为 **0.8.0**，默认运行形态是 Docker Compose、PostgreSQL 和单应用副本。
+基于 **MTProto 用户账号 + 管理 Bot** 的 Telegram 频道无来源搬运系统。当前版本为 **0.8.1**，默认运行形态是 Docker Compose、PostgreSQL 和单应用副本。
 
-正式版本下载：[GitHub Releases](https://github.com/moyy001/Tg-bot/releases/latest)。下载 `telegram-channel-relay-v0.8.0.zip`，包内包含源码、Vue 后台和完整中文部署教程；Docker 安装时自动构建后台资源。更新说明见 [v0.8.0 发布说明](docs/releases/v0.8.0.md)。
+版本下载：[GitHub Releases](https://github.com/moyy001/banyunBot/releases/latest)。下载 `telegram-channel-relay-v0.8.1.zip`，包内包含源码、Vue 后台和完整中文部署教程；Docker 安装时自动构建后台资源。更新说明见 [v0.8.1 发布说明](docs/releases/v0.8.1.md)。
 
 当前扩展版采用 Vue PureAdmin 后台，按任务、账号、内容、通知、授权、Bot 和系统运维分类。Bot 命令菜单只显示 `/start`，日常操作使用常驻菜单和分类按钮，原有命令继续兼容。操作顺序为登录搬运账号 → 添加来源和接收频道 → 检查权限 → 选择单条独立绑定 → 开始转发。账号登录、验证码数字键盘、两步验证、账号启停和轮询、权限重检、按钮名称与顺序均可在 Bot 内完成，网页也可操作同一份数据。完整用法见 [Bot 命令与按钮操作说明](docs/BOT_COMMANDS_ZH.md)，后台来源与构建方法见 [前端说明](docs/frontend.md)。
 
@@ -10,9 +10,9 @@
 
 在原程序基础上新增默认十二个 Bot 常驻入口、按独立任务保存的词语/外链过滤、删行替换、删除用户提及、带格式及 HTML 后缀，以及用户授权、任务数和北京时间每日成功帖额度。原有搬运、账号、普通/正则替换、图片检测、节奏、通知、核对、日志和命令功能保留。网页与 Bot 查询、修改同一份任务配置。操作顺序、权限范围和额度恢复见 [参考功能使用说明](docs/REFERENCE_FEATURES_ZH.md)。这些扩展功能与当前 Vue 后台一同提供。真实搬运、替换与各模式的验收进度见 [真实验收记录](docs/REAL_ACCEPTANCE_2026-10-03.md)，其中明确区分已通过、复测中及待定项目。
 
-## 当前源码新增：图片 OCR API 与文字编辑
+## 0.8.1 图片 OCR API 与文字编辑
 
-当前源码新增百炼 OCR 与原图文字编辑，支持文字替换、清除文字水印、网页和 Bot 预览。默认关闭，尚未包含在 v0.8.0 发布包中。配置和真实验收要求见 [图片 API 识别与编辑](docs/IMAGE_API_ZH.md)。
+v0.8.1 新增百炼 OCR 与原图文字编辑，支持文字替换、清除文字水印、网页和 Bot 预览，作为试验性可选功能提供，默认关闭。自动回归和模拟接口验证已通过，真实供应商识别、改图效果、耗时和费用仍待提供 API Key 后验收。旧 v0.8.0 发布包不包含这项功能。配置和真实验收要求见 [图片 API 识别与编辑](docs/IMAGE_API_ZH.md)。
 
 ## 0.7.2 配置检查、运行健康与替换预览
 
@@ -76,7 +76,7 @@
 搬运核对说明见 [docs/RECONCILIATION_0.5_ZH.md](docs/RECONCILIATION_0.5_ZH.md)。
 Web 后台与新版 Bot 设置说明见 [docs/ADMIN_UI_0.6_ZH.md](docs/ADMIN_UI_0.6_ZH.md)。
 用户制作/会员自定义表情说明见 [docs/CUSTOM_EMOJI_0.6.1_ZH.md](docs/CUSTOM_EMOJI_0.6.1_ZH.md)。
-**详细部署教程：**[从零安装、Bot/网页操作、测试、升级、备份恢复与迁移](docs/DEPLOYMENT_GUIDE_ZH.md)。教程已按当前扩展版界面与脚本核对，更新于 2026-10-06。
+**详细部署教程：**[从零安装、Bot/网页操作、测试、升级、备份恢复与迁移](docs/DEPLOYMENT_GUIDE_ZH.md)。教程已按当前扩展版界面与脚本核对，更新于 2026-10-16。
 
 ## 历史发送节奏
 

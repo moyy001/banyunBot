@@ -1,8 +1,8 @@
 # Telegram 搬运项目详细部署与使用教程
 
-更新日期：2026-10-06。适用于本仓库 v0.8.0：Python 搬运服务、Vue PureAdmin 后台、Telegram 管理 Bot、PostgreSQL 数据库。
+更新日期：2026-10-16。适用于本仓库 v0.8.1：Python 搬运服务、Vue PureAdmin 后台、Telegram 管理 Bot、PostgreSQL 数据库。
 
-本地开发版补充（2026-10-14）：新增百炼 OCR API 与原图文字编辑，操作见 [图片 API 配置和使用教程](IMAGE_API_ZH.md)。本教程中“图片检测只提醒、原图不擦水印”的说明对应 v0.8.0 及检测提醒规则；新编辑规则可以替换文字、清除文字水印，默认停用且需 API Key。已发布 v0.8.0 ZIP 尚不包含这项开发版功能。
+v0.8.1 新增百炼 OCR API 与原图文字编辑，作为默认关闭的试验性可选功能提供，操作见 [图片 API 配置和使用教程](IMAGE_API_ZH.md)。本教程中“图片检测只提醒、原图不擦水印”的说明对应检测提醒规则；新编辑规则可以替换文字、清除文字水印，需配置自己的 API Key。真实供应商识别、改图效果、耗时和费用尚未验收，启用前必须先预览。旧 v0.8.0 ZIP 不包含这项功能。
 
 本文按实际 `Dockerfile`、`compose.yaml`、安装脚本和当前页面编写。默认生产方案为 **一台 Linux VPS + Docker Compose + 一个 app 容器 + 一个 db 容器**。不需要另建一个前端项目，镜像会自动构建现有 Vue 后台。
 
@@ -107,20 +107,20 @@ sudo -i
 
 ### 2.2 私有仓库：下载 ZIP 并上传
 
-推荐从 [Releases](https://github.com/moyy001/Tg-bot/releases/latest) 下载正式版本 `telegram-channel-relay-v0.8.0.zip`；旁边的 `SHA256SUMS` 可用于核对文件完整性。下面保留 `main` 分支 ZIP 的示例，适合测试最新源码。两者均包含 Docker 安装所需的前端源码。
+推荐从 [Releases](https://github.com/moyy001/banyunBot/releases/latest) 下载正式版本 `telegram-channel-relay-v0.8.1.zip`；旁边的 `SHA256SUMS` 可用于核对文件完整性。下面保留 `main` 分支 ZIP 的示例，适合测试最新源码。两者均包含 Docker 安装所需的前端源码。
 
 使用正式包时，上传和进入目录示例如下，后续安装步骤相同：
 
 ```powershell
-scp "C:\Users\你的用户名\Downloads\telegram-channel-relay-v0.8.0.zip" root@VPS_IP:/root/
+scp "C:\Users\你的用户名\Downloads\telegram-channel-relay-v0.8.1.zip" root@VPS_IP:/root/
 ```
 
 ```bash
 apt-get update
 apt-get install -y unzip
-mkdir -p /root/Tg-bot-source-v0.8.0
-unzip -n /root/telegram-channel-relay-v0.8.0.zip -d /root/Tg-bot-source-v0.8.0
-cd /root/Tg-bot-source-v0.8.0/telegram-channel-relay-v0.8.0
+mkdir -p /root/Tg-bot-source-v0.8.1
+unzip -n /root/telegram-channel-relay-v0.8.1.zip -d /root/Tg-bot-source-v0.8.1
+cd /root/Tg-bot-source-v0.8.1/telegram-channel-relay-v0.8.1
 ls -a
 ```
 
@@ -128,19 +128,19 @@ ls -a
 
 **下载 main 源码的步骤：**
 
-1. 在自己电脑登录 GitHub，打开 [moyy001/Tg-bot](https://github.com/moyy001/Tg-bot)。
+1. 在自己电脑登录 GitHub，打开 [moyy001/banyunBot](https://github.com/moyy001/banyunBot)。
 2. 选择需要部署的分支，点击 **Code → Download ZIP**。默认分支为 `main`。
 3. ZIP 应来自 GitHub 源码，不要压缩你电脑整个运行目录；整个目录可能包含 `.env`、数据库和账号会话。
 4. 在电脑另开一个 PowerShell，把 ZIP 上传：
 
 ```powershell
-scp "C:\Users\你的用户名\Downloads\Tg-bot-main.zip" root@VPS_IP:/root/
+scp "C:\Users\你的用户名\Downloads\banyunBot-main.zip" root@VPS_IP:/root/
 ```
 
 自定义端口用大写 `-P`：
 
 ```powershell
-scp -P SSH_PORT "C:\Users\你的用户名\Downloads\Tg-bot-main.zip" root@VPS_IP:/root/
+scp -P SSH_PORT "C:\Users\你的用户名\Downloads\banyunBot-main.zip" root@VPS_IP:/root/
 ```
 
 回到 VPS 的 root 终端：
@@ -149,14 +149,14 @@ scp -P SSH_PORT "C:\Users\你的用户名\Downloads\Tg-bot-main.zip" root@VPS_IP
 apt-get update
 apt-get install -y unzip
 mkdir -p /root/Tg-bot-source-20261006
-unzip -n /root/Tg-bot-main.zip -d /root/Tg-bot-source-20261006
-cd /root/Tg-bot-source-20261006/Tg-bot-main
+unzip -n /root/banyunBot-main.zip -d /root/Tg-bot-source-20261006
+cd /root/Tg-bot-source-20261006/banyunBot-main
 ls -a
 ```
 
 目录日期仅作示例。后续上传新版本时使用新目录，避免旧文件混入。分支不同，ZIP 内目录名也可能不同；先 `ls` 查看，不要盲目复制示例目录。
 
-**成功判断：**当前目录可见 `INSTALL.sh`、`compose.yaml`、`Dockerfile`、`frontend`、`src`、`migrations`、`scripts`、`.env.example`。只看到一个 `Tg-bot-main` 文件夹时，说明还没进入源码根目录。
+**成功判断：**当前目录可见 `INSTALL.sh`、`compose.yaml`、`Dockerfile`、`frontend`、`src`、`migrations`、`scripts`、`.env.example`。只看到一个 `banyunBot-main` 文件夹时，说明还没进入源码根目录。
 
 ### 2.3 已配置 GitHub SSH 的用户：直接克隆
 
@@ -165,7 +165,7 @@ ls -a
 ```bash
 apt-get update
 apt-get install -y git
-git clone git@github.com:moyy001/Tg-bot.git /root/Tg-bot-source
+git clone git@github.com:moyy001/banyunBot.git /root/Tg-bot-source
 cd /root/Tg-bot-source
 ```
 
@@ -684,7 +684,7 @@ bash scripts/update.sh
 
 ```bash
 apt-get install -y rsync
-rsync -a --exclude='.env' --exclude='.local/' --exclude='backups/' --exclude='.install_complete' --exclude='.git/' /root/Tg-bot-source-new/Tg-bot-main/ /opt/telegram-channel-relay/
+rsync -a --exclude='.env' --exclude='.local/' --exclude='backups/' --exclude='.install_complete' --exclude='.git/' /root/Tg-bot-source-new/banyunBot-main/ /opt/telegram-channel-relay/
 cd /opt/telegram-channel-relay
 bash scripts/update.sh
 ```
@@ -892,7 +892,7 @@ free -h
 下载 GitHub 源码，解压并在 PowerShell 进入项目根目录：
 
 ```powershell
-Set-Location "D:\你的目录\Tg-bot-main"
+Set-Location "D:\你的目录\banyunBot-main"
 Copy-Item .env.example .env
 ```
 
