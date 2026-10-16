@@ -76,7 +76,9 @@ def task_health(
     elif head:
         due = utc(head.get("due_at"))
         started = utc(head.get("sending_started_at"))
-        if head["status"] == BatchStatus.SENDING:
+        if head.get("error_code") == "IMAGE_PROCESSING":
+            state, label = "image_processing", "正在识别和编辑图片"
+        elif head["status"] == BatchStatus.SENDING:
             stale = started is not None and (now - started).total_seconds() > stale_seconds
             state, label = (
                 ("suspected_stalled", "发送时间过长，请检查") if stale else ("sending", "正在发送")
@@ -154,6 +156,7 @@ async def health_payload(
                 RelayBatch.due_at,
                 RelayBatch.created_at,
                 RelayBatch.sending_started_at,
+                RelayBatch.error_code,
                 func.row_number()
                 .over(
                     partition_by=RelayBatch.task_id,

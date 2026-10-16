@@ -47,6 +47,8 @@ FALLBACK_PROMPTS = {
     "EditTextRule:waiting_replacement": "请输入替换后的文字；单独一个 - 表示替换为空。",
     "EditTextRule:waiting_test_text": "请输入测试文本；测试不会修改真实消息。",
     "EditDetectorRule:waiting_pattern": "请继续输入检测内容；Logo 规则请发送模板图片。",
+    "EditDetectorRule:waiting_replacement": "请继续输入替换后的图片文字。",
+    "EditDetectorRule:waiting_preview": "请继续发送测试图片进行预览；不向频道发帖。",
     "EditNotification:waiting_channel": "请输入通知群或频道的数字 ID。",
     "EditHistoryPacing:waiting_custom": "请输入历史节奏，例如 fixed 10、random 5 30。",
     "EditLivePacing:waiting_custom": "请输入后续节奏：source、fixed 秒数、random 最小秒 最大秒。",

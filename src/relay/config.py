@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     qr_enabled: bool = True
     logo_enabled: bool = False
     tesseract_lang: str = "eng"
+    image_api_enabled: bool = False
+    image_api_key: SecretStr = SecretStr("")
+    image_api_region: str = "beijing"
 
     @property
     def admin_user_ids(self) -> frozenset[int]:

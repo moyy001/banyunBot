@@ -272,7 +272,7 @@ def create_admin_app(
 
     app = web.Application(
         middlewares=[security_headers, api_errors, authentication],
-        client_max_size=3 * 1024 * 1024,
+        client_max_size=15 * 1024 * 1024,
     )
 
     async def health(_: web.Request) -> web.Response:
@@ -722,8 +722,12 @@ def create_admin_app(
     from relay.authorization_admin import register_authorization_routes
     from relay.channel_web import register_channel_routes
     from relay.content_admin import register_content_routes
+    from relay.image_api_web import register_image_api_routes
 
     register_content_routes(app, database, supervisor, bot_menu, action_locks, invalidate_overview)
+    register_image_api_routes(
+        app, getattr(getattr(supervisor, "processor", None), "image_api", None)
+    )
     register_authorization_routes(
         app, database, settings, supervisor, account_login, invalidate_overview
     )

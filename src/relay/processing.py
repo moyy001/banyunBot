@@ -13,6 +13,7 @@ from relay.contracts import AmbiguousDeliveryError, FloodWait, Notifier, Telegra
 from relay.db import Database
 from relay.detectors import DetectionPipeline
 from relay.domain import DetectionHit, MessageBatch
+from relay.image_api import ImageApiService
 from relay.models import Album, DetectionEvent, RelayTask
 from relay.queueing import batch_key
 from relay.rate_limit import AccountRateLimiter
@@ -46,6 +47,7 @@ class BatchProcessor:
         pipeline: DetectionPipeline,
         settings: Settings,
         rate_limiter: AccountRateLimiter | None = None,
+        image_api: ImageApiService | None = None,
     ) -> None:
         self.database = database
         self.gateway = gateway
@@ -53,6 +55,7 @@ class BatchProcessor:
         self.pipeline = pipeline
         self.settings = settings
         self.rate_limiter = rate_limiter or AccountRateLimiter()
+        self.image_api = image_api
 
     async def process(
         self,
@@ -88,6 +91,8 @@ class BatchProcessor:
                 if content_result.filtered:
                     return FilteredBatch(content_result.reason or "已按内容规则跳过")
                 transformed = content_result.batch
+                if self.image_api is not None:
+                    transformed = await self.image_api.prepare_batch(transformed)
             else:
                 transformed = prepared_batch
         except ValueError as exc:
@@ -142,7 +147,7 @@ class BatchProcessor:
                 await self._final_failure(task.id, batch, premium_error)
                 return None
 
-        hits = await self._detect(task.id, transformed, detector_rules)
+        hits = await self._detect(task.id, batch, detector_rules)
         if hits:
             try:
                 await self._save_hits(task.id, batch, hits)

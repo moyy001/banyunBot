@@ -18,6 +18,7 @@ from relay.db import Database
 from relay.detectors import DetectionPipeline, LogoDetector, OcrDetector, QrDetector
 from relay.domain import NotificationMode
 from relay.fsm_storage import SqlAlchemyFsmStorage
+from relay.image_api import ApiOcrDetector, ImageApiService
 from relay.locks import LockRegistry
 from relay.logging import configure_logging
 from relay.maintenance import MaintenanceService
@@ -76,8 +77,12 @@ async def run() -> None:
     locks = LockRegistry()
 
     detectors: list[Detector] = []
-    if settings.ocr_enabled:
-        detectors.append(OcrDetector(settings.tesseract_lang))
+    image_api = ImageApiService(database, settings)
+    detectors.append(
+        ApiOcrDetector(
+            image_api, OcrDetector(settings.tesseract_lang) if settings.ocr_enabled else None
+        )
+    )
     if settings.qr_enabled:
         detectors.append(QrDetector())
     if settings.logo_enabled:
@@ -85,7 +90,13 @@ async def run() -> None:
     pipeline = DetectionPipeline(detectors)
     rate_limiter = AccountRateLimiter(settings.global_send_min_interval_seconds)
     processor = BatchProcessor(
-        database, gateway, notifier, pipeline, settings, rate_limiter=rate_limiter
+        database,
+        gateway,
+        notifier,
+        pipeline,
+        settings,
+        rate_limiter=rate_limiter,
+        image_api=image_api,
     )
     assembler = BatchAssembler(
         gateway,

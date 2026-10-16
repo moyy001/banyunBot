@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 from relay.config import Settings
 from relay.db import Database
 from relay.domain import BatchStatus
+from relay.image_api import cleanup_image_api_cache
 from relay.models import AuditLog, BotConversation, DetectionEvent, RelayAuditRun, RelayBatch
 from relay.repositories import MaintenanceRepository, ProcessingRepository, affected_rows
 
@@ -68,7 +69,9 @@ class MaintenanceService:
             snapshot_rows = list(
                 (
                     await session.execute(
-                        select(RelayBatch.id, RelayBatch.payload).where(
+                        select(
+                            RelayBatch.id, RelayBatch.payload, RelayBatch.delivered_payload
+                        ).where(
                             RelayBatch.status.in_([BatchStatus.SUCCESS, BatchStatus.SKIPPED]),
                             RelayBatch.completed_at.is_not(None),
                             RelayBatch.completed_at < snapshot_cutoff,
@@ -78,8 +81,11 @@ class MaintenanceService:
             )
         purged_snapshots = await asyncio.to_thread(
             self._purge_snapshot_files,
-            [(row.id, row.payload) for row in snapshot_rows],
+            [(row.id, row.payload + (row.delivered_payload or [])) for row in snapshot_rows],
             self.settings.media_snapshot_dir,
+        )
+        await asyncio.to_thread(
+            cleanup_image_api_cache, self.settings.media_snapshot_dir, snapshot_cutoff
         )
         self.settings.health_file.parent.mkdir(parents=True, exist_ok=True)
         self.settings.health_file.touch()

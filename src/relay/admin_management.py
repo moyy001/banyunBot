@@ -18,6 +18,7 @@ from relay.config import Settings
 from relay.contracts import TelegramGateway
 from relay.db import Database
 from relay.domain import NotificationMode, RelayMode, RuleKind, TaskStatus
+from relay.image_api import rule_options
 from relay.models import (
     AuditLog,
     DetectorRule,
@@ -229,6 +230,8 @@ def register_management_routes(
                         "pattern": r.pattern,
                         "enabled": r.enabled,
                         "has_template": bool(r.options.get("template_path")),
+                        "image_action": r.options.get("action", "notify"),
+                        "replacement": r.options.get("replacement", ""),
                     }
                     for r in images
                 ],
@@ -415,11 +418,58 @@ def register_management_routes(
                         if type(value.get("enabled")) is not bool:
                             raise fail("检测开关无效")
                         item.enabled = value["enabled"]
+                        if "pattern" in value:
+                            pattern = str(value["pattern"]).strip()
+                            if not pattern or len(pattern) > 2000:
+                                raise fail("匹配内容不能为空或超过 2000 字")
+                            item.pattern = pattern
+                        if "image_action" in value:
+                            item.options = {
+                                **item.options,
+                                **rule_options(
+                                    item.detector,
+                                    {
+                                        "action": value["image_action"],
+                                        "replacement": value.get("replacement", ""),
+                                    },
+                                ),
+                            }
+                        if item.options.get("action", "notify") != "notify":
+                            if len(item.pattern) > 300:
+                                raise fail("图片编辑匹配文字最多 300 字")
+                            if item.enabled:
+                                service = getattr(
+                                    getattr(supervisor, "processor", None), "image_api", None
+                                )
+                                config = await service.store.load() if service is not None else None
+                                if config is None or not config.enabled or not config.api_key:
+                                    raise fail("请先配置并启用图片 API，再开启编辑规则")
                     else:
                         detector, pattern = str(value["detector"]), str(value["pattern"]).strip()
                         if detector not in {"ocr", "qr", "logo"} or not pattern:
                             raise fail("检测器和匹配内容无效")
-                        options: dict[str, Any] = {}
+                        options: dict[str, Any] = dict(
+                            rule_options(
+                                detector,
+                                {
+                                    "action": value.get("image_action", "notify"),
+                                    "replacement": value.get("replacement", ""),
+                                },
+                            )
+                        )
+                        is_edit = options["action"] != "notify"
+                        if is_edit and len(pattern) > 300:
+                            raise fail("图片编辑匹配文字最多 300 字")
+                        enabled = value.get("enabled", not is_edit)
+                        if type(enabled) is not bool:
+                            raise fail("图片规则启用状态无效")
+                        if is_edit and enabled:
+                            service = getattr(
+                                getattr(supervisor, "processor", None), "image_api", None
+                            )
+                            config = await service.store.load() if service is not None else None
+                            if config is None or not config.enabled or not config.api_key:
+                                raise fail("请先配置并启用图片 API，再开启编辑规则")
                         if detector == "logo":
                             if settings is None:
                                 raise fail("Logo 配置未启用")
@@ -446,7 +496,7 @@ def register_management_routes(
                                 detector=detector,
                                 pattern=pattern[:2000],
                                 options=options,
-                                enabled=True,
+                                enabled=enabled,
                             )
                         )
             except BaseException:

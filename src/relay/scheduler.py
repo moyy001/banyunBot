@@ -21,6 +21,7 @@ from relay.domain import (
     HistoryPacingMode,
     TaskStatus,
 )
+from relay.image_api import ImageApiError, can_edit_media
 from relay.models import DeliveryOperation, RelayBatch, RelayTask
 from relay.processing import AuthorizationDeliveryDenied, BatchProcessor
 from relay.queueing import BLOCKING_BATCH_STATUSES, BatchQueueRepository, batch_key, row_to_batch
@@ -63,6 +64,7 @@ class PersistentTaskScheduler:
         detector_rules: dict[str, list[str]],
         *,
         now: datetime | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> SchedulerResult:
         current_time = now or datetime.now(UTC)
         async with self.database.session() as session:
@@ -119,10 +121,91 @@ class PersistentTaskScheduler:
                 task.paused = True
                 task.status = TaskStatus.PAUSED
                 return SchedulerResult.BLOCKED
-            row.error_code = None
-            row.error_detail = None
-            await repository.mark_sending(row)
+            image_api = getattr(self.processor, "image_api", None)
+            prepare_images = (
+                image_api is not None
+                and any(can_edit_media(message.media) for message in content.batch.messages)
+                and bool(await image_api.rules(task_id))
+            )
+            delivery_batch = content.batch
+            row.error_code = "IMAGE_PROCESSING" if prepare_images else None
+            row.error_detail = "正在识别和编辑图片" if prepare_images else None
+            if not prepare_images:
+                await repository.mark_sending(row)
             row_id = row.id
+
+        if prepare_images:
+            assert image_api is not None
+            try:
+                image_job = asyncio.create_task(image_api.prepare_batch(content.batch))
+                stop_job = (
+                    asyncio.create_task(stop_event.wait()) if stop_event is not None else None
+                )
+                try:
+                    if stop_job is not None:
+                        await asyncio.wait(
+                            (image_job, stop_job), return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if stop_event is not None and stop_event.is_set():
+                            image_job.cancel()
+                    delivery_batch = await image_job
+                finally:
+                    if not image_job.done():
+                        image_job.cancel()
+                    if stop_job is not None:
+                        stop_job.cancel()
+                    await asyncio.gather(
+                        image_job,
+                        *([stop_job] if stop_job is not None else []),
+                        return_exceptions=True,
+                    )
+            except asyncio.CancelledError:
+                async with self.database.session() as session:
+                    stored = await session.get(RelayBatch, row_id)
+                    if stored is not None:
+                        await settle_delivery(
+                            session,
+                            task_id,
+                            stored.batch_key,
+                            success=False,
+                            confirmed_not_delivered=True,
+                        )
+                        stored.error_code = None
+                        stored.error_detail = None
+                raise
+            except Exception as exc:
+                async with self.database.session() as session:
+                    stored = await session.get(RelayBatch, row_id)
+                    if stored is not None:
+                        await BatchQueueRepository(session).mark_failed(
+                            stored,
+                            code="IMAGE_API_FAILED",
+                            detail=str(exc)
+                            if isinstance(exc, ImageApiError)
+                            else "图片快照读取或保存失败",
+                        )
+                return SchedulerResult.BLOCKED
+            async with self.database.session() as session:
+                stored = await session.get(RelayBatch, row_id)
+                current_task = await session.get(RelayTask, task_id)
+                if stored is None or current_task is None:
+                    return SchedulerResult.IDLE
+                if current_task.paused or (stop_event is not None and stop_event.is_set()):
+                    await settle_delivery(
+                        session,
+                        task_id,
+                        stored.batch_key,
+                        success=False,
+                        confirmed_not_delivered=True,
+                    )
+                    stored.error_code = None
+                    stored.error_detail = None
+                    return SchedulerResult.BLOCKED
+                if stored.status != BatchStatus.QUEUED:
+                    return SchedulerResult.BLOCKED
+                stored.error_code = None
+                stored.error_detail = None
+                await BatchQueueRepository(session).mark_sending(stored)
 
         try:
             result = await self.processor.deliver(
@@ -131,7 +214,7 @@ class PersistentTaskScheduler:
                 replacement_rules,
                 detector_rules,
                 durable_delivery=True,
-                prepared_batch=content.batch,
+                prepared_batch=delivery_batch,
             )
         except AuthorizationDeliveryDenied as exc:
             async with self.database.session() as session:
@@ -199,7 +282,7 @@ class PersistentTaskScheduler:
             stored = await session.get(RelayBatch, row_id)
             if stored is not None:
                 await BatchQueueRepository(session).mark_success(
-                    stored, list(result), delivered_batch=content.batch
+                    stored, list(result), delivered_batch=delivery_batch
                 )
         report = None
         if stored is not None and self.reconciler is not None:

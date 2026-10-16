@@ -3,13 +3,22 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendMessage
-from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Update, User
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendMessage, SendPhoto
+from aiogram.types import (
+    CallbackQuery,
+    Chat,
+    InlineKeyboardMarkup,
+    Message,
+    PhotoSize,
+    Update,
+    User,
+)
 from aiohttp import CookieJar
 from aiohttp.test_utils import TestClient, TestServer
 from sqlalchemy import select
@@ -17,7 +26,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from relay.admin_web import create_admin_app
 from relay.bot_commands import COMMANDS, MENU_COMMAND_NAMES, command_help, command_menu
-from relay.bot_ui import EditTextRule, build_router
+from relay.bot_ui import EditDetectorRule, EditTextRule, build_router
 from relay.config import Settings
 from relay.domain import TaskStatus
 from relay.models import Base, DetectorRule, NotificationSetting, RelayTask, TextRule
@@ -41,7 +50,7 @@ class RecordingSession(BaseSession):
             return True
         if isinstance(method, GetMe):
             return User(id=1234567890, is_bot=True, first_name="test", username="test_bot")
-        if isinstance(method, (SendMessage, EditMessageText)):
+        if isinstance(method, (SendMessage, EditMessageText, SendPhoto)):
             return Message(
                 message_id=method.message_id if isinstance(method, EditMessageText) else 100,
                 chat=Chat(
@@ -49,11 +58,11 @@ class RecordingSession(BaseSession):
                     type="supergroup" if method.chat_id < 0 else "private",
                 ),
                 date=NOW,
-                text=method.text,
+                text=getattr(method, "text", None),
                 reply_markup=method.reply_markup
                 if isinstance(method.reply_markup, InlineKeyboardMarkup)
                 else None,
-            )
+            ).as_(bot)
         raise AssertionError(type(method).__name__)
 
     async def stream_content(self, url, **kwargs):
@@ -115,7 +124,9 @@ async def environment(tmp_path):
     gateway, supervisor = Gateway(), Supervisor()
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher.include_router(
-        build_router(settings, database, gateway, supervisor, SimpleNamespace(), SimpleNamespace())
+        build_router(
+            settings, database, gateway, supervisor, SimpleNamespace(bot=bot), SimpleNamespace()
+        )
     )
     yield SimpleNamespace(
         database=database,
@@ -238,6 +249,137 @@ async def test_recovery_completion_replaces_confirmation_with_record_and_task_bu
     assert not any(":retry_confirm:" in value or ":skip_confirm:" in value for value in actions)
     requests = await click(environment, f"task:logs:{task_id}")
     assert any(isinstance(item, EditMessageText) and item.reply_markup for item in requests)
+
+
+async def test_image_edit_buttons_save_disabled_rule_and_preserve_input(environment):
+    task_id = await create_task(environment)
+    async with environment.database.session() as session:
+        task = await session.get(RelayTask, task_id)
+        task.paused = True
+        task.status = TaskStatus.PAUSED
+    await click(environment, f"image:add:{task_id}:ocr_replace")
+    await send(environment, "原文字水印")
+    state = environment.dispatcher.fsm.get_context(bot=environment.bot, chat_id=7, user_id=7)
+    assert await state.get_state() == EditDetectorRule.waiting_replacement.state
+    await click(environment, "home:dashboard")
+    assert await state.get_state() == EditDetectorRule.waiting_replacement.state
+    output = await send(environment, "我的文字水印")
+    assert "默认停用" in output.text
+    async with environment.database.session() as session:
+        rule = await session.scalar(select(DetectorRule).where(DetectorRule.task_id == task_id))
+        assert rule.pattern == "原文字水印"
+        assert rule.options == {"action": "replace_text", "replacement": "我的文字水印"}
+        assert not rule.enabled
+        rule_id = rule.id
+    requests = await click(environment, f"image:toggle:{task_id}:{rule_id}")
+    assert any(
+        isinstance(item, AnswerCallbackQuery) and "API" in (item.text or "") for item in requests
+    )
+    await click(environment, f"image:preview:{task_id}:{rule_id}")
+    assert await state.get_state() == EditDetectorRule.waiting_preview.state
+    assert "百炼" in environment.session.requests[-2].text
+
+
+async def test_erase_image_rule_saves_without_replacement(environment):
+    task_id = await create_task(environment)
+    async with environment.database.session() as session:
+        task = await session.get(RelayTask, task_id)
+        task.paused = True
+    await click(environment, f"image:add:{task_id}:ocr_erase")
+    await send(environment, "原文字水印")
+    async with environment.database.session() as session:
+        rule = await session.scalar(select(DetectorRule).where(DetectorRule.task_id == task_id))
+        assert not rule.enabled and rule.options["action"] == "erase_text"
+
+
+@pytest.mark.parametrize("download_failed", [False, True])
+async def test_bot_photo_preview_returns_result_or_preserves_retry_without_enabling_rule(
+    environment, monkeypatch, download_failed
+):
+    task_id = await create_task(environment)
+    async with environment.database.session() as session:
+        rule = DetectorRule(
+            task_id=task_id,
+            detector="ocr",
+            pattern="旧字",
+            enabled=False,
+            options={"action": "replace_text", "replacement": "新字"},
+        )
+        session.add(rule)
+        await session.flush()
+        rule_id = rule.id
+    process = AsyncMock(return_value={"image": b"edited-preview", "edited": True})
+    environment.supervisor.processor = SimpleNamespace(image_api=SimpleNamespace(process=process))
+
+    async def download(bot, source, *, destination):
+        if download_failed:
+            raise TimeoutError("private-download-detail")
+        destination.write(b"original-preview")
+
+    monkeypatch.setattr(Bot, "download", download)
+    await click(environment, f"image:preview:{task_id}:{rule_id}")
+    await environment.dispatcher.feed_update(
+        environment.bot,
+        Update(
+            update_id=3,
+            message=Message(
+                message_id=4,
+                date=NOW,
+                chat=CHAT,
+                from_user=ADMIN,
+                photo=[
+                    PhotoSize(
+                        file_id="test-photo",
+                        file_unique_id="test-unique",
+                        width=640,
+                        height=480,
+                        file_size=1024,
+                    )
+                ],
+            ),
+        ),
+    )
+    state = environment.dispatcher.fsm.get_context(bot=environment.bot, chat_id=7, user_id=7)
+    if download_failed:
+        assert await state.get_state() == EditDetectorRule.waiting_preview.state
+        assert process.await_count == 0
+        output = [m for m in environment.session.requests if isinstance(m, EditMessageText)][-1]
+        assert "暂时失败" in output.text and "private-download-detail" not in output.text
+        assert output.reply_markup
+    else:
+        assert await state.get_state() is None
+        assert process.call_args.args[0] == b"original-preview"
+        assert process.call_args.kwargs == {"preview": True}
+        output = [m for m in environment.session.requests if isinstance(m, SendPhoto)][-1]
+        assert output.photo.data == b"edited-preview" and output.reply_markup
+    async with environment.database.session() as session:
+        assert not (await session.get(DetectorRule, rule_id)).enabled
+
+
+async def test_bot_edit_reuses_rule_id_and_disables_it_until_reviewed(environment):
+    task_id = await create_task(environment)
+    async with environment.database.session() as session:
+        (await session.get(RelayTask, task_id)).paused = True
+        rule = DetectorRule(
+            task_id=task_id,
+            detector="ocr",
+            pattern="旧字",
+            enabled=True,
+            options={"action": "replace_text", "replacement": "原替换"},
+        )
+        session.add(rule)
+        await session.flush()
+        rule_id = rule.id
+    await click(environment, f"image:change:{task_id}:{rule_id}")
+    await send(environment, "新的匹配")
+    await send(environment, "新的替换")
+    async with environment.database.session() as session:
+        rows = (
+            await session.scalars(select(DetectorRule).where(DetectorRule.task_id == task_id))
+        ).all()
+        assert len(rows) == 1 and rows[0].id == rule_id
+        assert rows[0].pattern == "新的匹配" and rows[0].options["replacement"] == "新的替换"
+        assert not rows[0].enabled
 
 
 def test_all_registered_commands_have_help_and_valid_telegram_descriptions():

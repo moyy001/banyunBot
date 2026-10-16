@@ -90,7 +90,7 @@ export default [
         path: "/content/images",
         name: "RelayImageRules",
         component: () => import("@/views/relay/image-rules.vue"),
-        meta: { title: "图片检测规则" }
+        meta: { title: "图片检测与替换" }
       },
       {
         path: "/content/filter",

@@ -685,6 +685,7 @@ class RelaySupervisor:
                     runtime.task.id,
                     runtime.replacement_rules,
                     runtime.detector_rules,
+                    stop_event=runtime.stop_event,
                 )
             if runtime.stop_requested:
                 return
@@ -952,6 +953,8 @@ class RelaySupervisor:
                 ]
                 detectors: dict[str, list[str]] = {}
                 for row in detector_rows:
+                    if row.options.get("action", "notify") != "notify":
+                        continue
                     value = row.pattern
                     if row.detector == "logo":
                         value = str(row.options.get("template_path", ""))

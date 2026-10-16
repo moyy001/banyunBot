@@ -62,7 +62,11 @@ const task = mode => ({
   }
 });
 
-async function fixture(mode = "history_and_live", page = "task-settings") {
+async function fixture(
+  mode = "history_and_live",
+  page = "task-settings",
+  props = {}
+) {
   const id = ++fixtureId;
   const context = {
     route: reactive({ path: "/tasks/settings", query: { task: "12" } }),
@@ -73,6 +77,16 @@ async function fixture(mode = "history_and_live", page = "task-settings") {
     confirmations: [],
     messages: [],
     errors: [],
+    savedImageConfig: {
+      enabled: false,
+      api_key_configured: true,
+      region: "beijing",
+      workspace: "",
+      edit_model: "qwen-image-2.0",
+      timeout_seconds: 180,
+      daily_limit: 100
+    },
+    savedImages: [],
     savedTask: task(mode),
     savedButtons: [
       {
@@ -87,6 +101,17 @@ async function fixture(mode = "history_and_live", page = "task-settings") {
     failNextDetail: false,
     confirm: () => Promise.resolve(),
     async request(path, payload) {
+      if (path === "image-api/config") {
+        if (payload)
+          this.savedImageConfig = { ...payload, api_key_configured: true };
+        const config = copy(this.savedImageConfig);
+        delete config.api_key;
+        return { ok: true, config };
+      }
+      if (path === "management/tasks/12/image-rules") {
+        this.savedImages.push({ ...copy(payload), id: 10 });
+        return { ok: true };
+      }
       if (path === "bot/menu") {
         if (this.failNextDetail) {
           this.failNextDetail = false;
@@ -103,7 +128,11 @@ async function fixture(mode = "history_and_live", page = "task-settings") {
           this.failNextDetail = false;
           throw new Error("detail refresh unavailable");
         }
-        return { task: copy(this.savedTask) };
+        return {
+          task: copy(this.savedTask),
+          images: copy(this.savedImages),
+          detectors: { ocr: false, qr: true, logo: true }
+        };
       }
       throw new Error(`Unexpected settings test request: ${path}`);
     }
@@ -151,6 +180,8 @@ async function fixture(mode = "history_and_live", page = "task-settings") {
     "element-plus": stubs,
     "@/api/relay": stubs,
     "./TaskPicker.vue": stubs,
+    "./ImageApiSettings.vue": stubs,
+    "./ImageRulePreview.vue": stubs,
     "./PacingFields.vue": stubs
   };
   const rewriteImports = code =>
@@ -184,7 +215,7 @@ async function fixture(mode = "history_and_live", page = "task-settings") {
     asModule(rewriteImports(code) + `\n// settings fixture ${id}`)
   );
   component.render = () => null;
-  const app = renderer.createApp(component);
+  const app = renderer.createApp(component, props);
   app.mount({ children: [] });
   let closed = false;
   return {
@@ -199,6 +230,162 @@ async function fixture(mode = "history_and_live", page = "task-settings") {
     }
   };
 }
+
+test("image API settings clear the entered key only after a successful save", async () => {
+  const f = await fixture(undefined, "ImageApiSettings");
+  try {
+    await tick();
+    assert.equal(f.state.configured, true);
+    assert.equal(f.state.form.api_key, "");
+    await f.state.show();
+    f.state.form.api_key = "test-only-new-key";
+    f.state.form.enabled = true;
+    const hold = deferred();
+    const request = f.context.request.bind(f.context);
+    f.context.request = async (...args) => {
+      if (args[1]) await hold.promise;
+      return request(...args);
+    };
+    const saving = f.state.save();
+    assert.equal(f.context.navigate("/tasks/index"), false);
+    hold.resolve();
+    await saving;
+    assert.equal(f.state.form.api_key, "");
+    assert.equal(f.state.open, false);
+    assert.equal(f.state.enabled, true);
+    assert.equal(f.posts()[0].payload.api_key, "test-only-new-key");
+  } finally {
+    f.close();
+  }
+});
+
+test("failed image API save preserves the draft and cancel clears its entered key", async () => {
+  const f = await fixture(undefined, "ImageApiSettings");
+  try {
+    await tick();
+    await f.state.show();
+    f.state.form.api_key = "test-only-new-key";
+    f.context.request = async () => {
+      throw new Error("API configuration unavailable");
+    };
+    await f.state.save();
+    assert.equal(f.state.open, true);
+    assert.equal(f.state.form.api_key, "test-only-new-key");
+    assert.equal(f.context.navigate("/tasks/index"), false);
+    f.state.cancel();
+    assert.equal(f.state.form.api_key, "");
+    assert.equal(f.context.navigate("/tasks/index"), true);
+  } finally {
+    f.close();
+  }
+});
+
+test("new image edit rules default to disabled and enabling requires a configured API", async () => {
+  const f = await fixture(undefined, "image-rules");
+  try {
+    await tick();
+    f.state.add();
+    f.state.form.detector = "ocr";
+    f.state.form.image_action = "replace_text";
+    await tick();
+    assert.equal(f.state.form.enabled, false);
+    f.state.form.pattern = "OLD BRAND";
+    f.state.form.replacement = "NEW BRAND";
+    f.state.form.enabled = true;
+    await f.state.save();
+    assert.equal(f.posts().length, 0);
+    assert.equal(f.state.dialog, true);
+    f.state.form.enabled = false;
+    await f.state.save();
+    assert.equal(f.posts()[0].payload.enabled, false);
+    assert.equal(f.state.dialog, false);
+    assert.equal(f.state.data.images.length, 1);
+  } finally {
+    f.close();
+  }
+});
+
+test("changing a saved image edit rule disables it until the operator enables it again", async () => {
+  const f = await fixture(undefined, "image-rules");
+  try {
+    await tick();
+    f.state.edit({
+      id: 10,
+      detector: "ocr",
+      pattern: "OLD",
+      image_action: "replace_text",
+      replacement: "NEW",
+      enabled: true
+    });
+    await tick();
+    assert.equal(f.state.form.enabled, false);
+    f.state.form.enabled = true;
+    await tick();
+    assert.equal(f.state.form.enabled, true);
+    f.state.form.replacement = "UPDATED";
+    await tick();
+    assert.equal(f.state.form.enabled, false);
+  } finally {
+    f.close();
+  }
+});
+
+test("image preview requires a picture, posts only the draft, and prevents duplicate calls while waiting", async () => {
+  const f = await fixture(undefined, "ImageRulePreview", {
+    taskId: 12,
+    pattern: "OLD",
+    action: "replace_text",
+    replacement: "NEW"
+  });
+  try {
+    await f.state.preview();
+    assert.equal(f.posts().length, 0);
+    f.state.original = "data:image/png;base64,dGVzdA==";
+    const hold = deferred();
+    f.context.request = async () => {
+      await hold.promise;
+      return { edited: true, image: "dGVzdA==", mime_type: "image/png" };
+    };
+    const preview = f.state.preview();
+    assert.equal(f.state.busy, true);
+    await f.state.preview();
+    assert.equal(f.posts().length, 1);
+    assert.equal(f.posts()[0].path, "tasks/12/image-preview");
+    assert.deepEqual(f.posts()[0].payload.rule, {
+      pattern: "OLD",
+      action: "replace_text",
+      replacement: "NEW"
+    });
+    hold.resolve();
+    await preview;
+    assert.equal(f.state.busy, false);
+    assert.equal(f.state.image, "data:image/png;base64,dGVzdA==");
+  } finally {
+    f.close();
+  }
+});
+
+test("failed image preview keeps the selected picture for retry", async () => {
+  const f = await fixture(undefined, "ImageRulePreview", {
+    taskId: 12,
+    pattern: "OLD",
+    action: "erase_text",
+    replacement: ""
+  });
+  try {
+    f.state.original = "data:image/png;base64,dGVzdA==";
+    f.context.request = async () => {
+      throw new Error("API unavailable");
+    };
+    await f.state.preview();
+    assert.equal(f.state.busy, false);
+    assert.equal(f.state.original, "data:image/png;base64,dGVzdA==");
+    assert.equal(f.context.errors.length, 1);
+    assert.equal(f.state.result, undefined);
+  } finally {
+    f.close();
+  }
+});
 
 test("switching back to live-only still requires confirmation after a successful save and failed detail refresh", async () => {
   const f = await fixture("live_only");

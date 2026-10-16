@@ -85,7 +85,7 @@ async def test_gap_discovery_wakes_idle_worker_without_waiting_scan_interval(dat
     runtime.mode = RuntimeMode.RUNNING
     calls = 0
 
-    async def schedule(*args):
+    async def schedule(*args, stop_event=None):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -126,7 +126,7 @@ async def test_concurrent_wake_during_scheduling_is_not_lost(database, result_na
     runtime.mode = RuntimeMode.RUNNING
     calls = 0
 
-    async def schedule(*args):
+    async def schedule(*args, stop_event=None):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -197,7 +197,7 @@ async def test_pause_waits_for_inflight_send_and_stops_blocked_worker(database) 
     runtime.mode = RuntimeMode.RUNNING
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def send(*args):
+    async def send(*args, stop_event=None):
         from relay.scheduler import SchedulerResult
 
         entered.set()
@@ -208,7 +208,7 @@ async def test_pause_waits_for_inflight_send_and_stops_blocked_worker(database) 
     supervisor.runtimes[stored.id] = runtime
     supervisor.by_source[stored.source_chat_id] = [runtime]
     runtime.worker = asyncio.create_task(supervisor._worker(runtime))
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=2)
     pause = asyncio.create_task(supervisor.pause_task(stored.id, persist=False))
     await asyncio.sleep(0)
     assert not pause.done()
@@ -242,7 +242,7 @@ async def test_history_readback_does_not_stall_live_delivery(database, mode):
     entered, release = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def schedule(*args):
+    async def schedule(*args, stop_event=None):
         nonlocal calls
         calls += 1
         if calls == 1:
