@@ -158,6 +158,12 @@ async function fixture(
     export const onBeforeRouteLeave = check => env.leave.push(check);
     export const onBeforeRouteUpdate = check => env.update.push(check);
     export const request = (path, payload) => {
+      if (path.startsWith("tasks?")) {
+        const items = [{id: 12}, {id: 13}];
+        const selected = Number(new URLSearchParams(path.split("?")[1]).get("selected_id"));
+        return Promise.resolve({items, total: 2, offset: 0, limit: 20, has_more: false,
+          selected: items.find(task => task.id === selected) || null});
+      }
       env.calls.push({ path, payload: payload === undefined ? undefined : JSON.parse(JSON.stringify(payload)) });
       return env.request(path, payload);
     };
@@ -230,6 +236,77 @@ async function fixture(
     }
   };
 }
+
+test("configuration conflicts retain the draft and expose a reload warning", async () => {
+  const f = await fixture();
+  try {
+    await tick();
+    f.state.data.task.revision = 1;
+    f.state.data.task.history.mode = "fixed_interval";
+    f.state.data.task.history.fixed_delay_seconds = 37;
+    const original = f.context.request.bind(f.context);
+    f.context.request = (path, payload) => {
+      if (path.endsWith("/settings"))
+        return Promise.reject(
+          Object.assign(new Error("配置已修改"), {
+            code: "configuration_changed"
+          })
+        );
+      return original(path, payload);
+    };
+    await f.state.save();
+    assert.equal(f.state.configurationConflict, true);
+    assert.equal(f.state.dirty, true);
+    assert.equal(f.state.data.task.history.fixed_delay_seconds, 37);
+    assert.equal(f.posts()[0].payload.revision, 1);
+    assert.equal(f.state.saving, false);
+    assert.equal(
+      f.context.messages.some(message => message.type === "success"),
+      false
+    );
+  } finally {
+    f.close();
+  }
+});
+
+test("saved but unloaded configuration reports a warning instead of false success", async () => {
+  const f = await fixture();
+  try {
+    await tick();
+    f.state.data.task.revision = 1;
+    f.state.data.task.history.mode = "fixed_interval";
+    f.state.data.task.history.fixed_delay_seconds = 37;
+    const original = f.context.request.bind(f.context);
+    f.context.request = (path, payload) => {
+      if (path.endsWith("/settings")) {
+        f.context.savedTask = { ...copy(payload), revision: 2, paused: true };
+        return Promise.resolve({
+          ok: true,
+          revision: 2,
+          reload_pending: true,
+          paused: true
+        });
+      }
+      return original(path, payload);
+    };
+    await f.state.save();
+    assert.equal(f.state.data.task.revision, 2);
+    assert.equal(f.state.dirty, false);
+    assert.equal(
+      f.context.messages.some(
+        message =>
+          message.type === "warning" && message.text.includes("配置已保存")
+      ),
+      true
+    );
+    assert.equal(
+      f.context.messages.some(message => message.type === "success"),
+      false
+    );
+  } finally {
+    f.close();
+  }
+});
 
 test("image API settings clear the entered key only after a successful save", async () => {
   const f = await fixture(undefined, "ImageApiSettings");

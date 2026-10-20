@@ -86,6 +86,15 @@ async function fixture() {
       return globalThis.__relayState.prompt(...args);
     } };
     export const request = (path, payload) => {
+      if (path.startsWith("tasks?")) {
+        if (globalThis.__relayState.taskPage) return globalThis.__relayState.taskPage(path);
+        globalThis.__relayState.overviewCalls++;
+        return globalThis.__relayState.overview().then(result => {
+          const selected = Number(new URLSearchParams(path.split("?")[1]).get("selected_id"));
+          return {items: result.tasks, total: result.tasks.length, offset: 0, limit: 20,
+            has_more: false, selected: result.tasks.find(task => task.id === selected) || null};
+        });
+      }
       globalThis.__relayState.calls.push({path, payload: payload === undefined ? undefined : JSON.parse(JSON.stringify(payload))});
       return globalThis.__relayState.request(path, payload);
     };
@@ -128,7 +137,7 @@ async function fixture() {
   }
   fixtureId++;
   const overviewUrl = await compile("useOverview");
-  const { useOverview } = await import(overviewUrl);
+  const { useOverview, useTaskList } = await import(overviewUrl);
   const guardUrl = await compile("useDraftGuard");
   const selectionUrl = await compile("useTaskSelection", {
     "./useOverview": overviewUrl
@@ -156,7 +165,18 @@ async function fixture() {
   return {
     context,
     useOverview,
+    useTaskList,
     useTaskDetails,
+    async picker(props) {
+      const { default: component } = await import(
+        await compile("TaskPicker.vue", { "./useOverview": overviewUrl })
+      );
+      component.render = () => null;
+      const app = renderer.createApp(component, props);
+      app.mount({ children: [] });
+      apps.push(app);
+      return app._instance.setupState;
+    },
     mount,
     async contentPage({ renderTags = false } = {}) {
       const { default: component } = await import(
@@ -693,6 +713,167 @@ test("an initial task list failure exposes retry and recovers a valid selected t
     assert.equal(state.id.value, 12);
     assert.equal(state.data.value.task.id, 12);
     assert.equal(f.context.overviewCalls, 2);
+  } finally {
+    f.close();
+  }
+});
+
+const pageResult = (ids, extra = {}) => ({
+  items: ids.map(id => ({
+    id,
+    source: `Source ${id}`,
+    target: `Target ${id}`
+  })),
+  total: 205,
+  offset: 0,
+  limit: 20,
+  has_more: true,
+  selected: null,
+  ...extra
+});
+
+test("task pages are bounded server requests and a late old page cannot replace the new page", async () => {
+  const f = await fixture();
+  const requests = [];
+  f.context.taskPage = path => {
+    const pending = deferred();
+    requests.push({ path, ...pending });
+    return pending.promise;
+  };
+  try {
+    const state = f.mount(() => f.useTaskList({ poll: false }));
+    assert.equal(
+      new URLSearchParams(requests[0].path.split("?")[1]).get("limit"),
+      "20"
+    );
+    state.page.value = 2;
+    await tick();
+    assert.equal(
+      new URLSearchParams(requests[1].path.split("?")[1]).get("offset"),
+      "20"
+    );
+    requests[1].resolve(pageResult([185, 184], { offset: 20 }));
+    await tick();
+    requests[0].resolve(pageResult([205, 204]));
+    await tick();
+    assert.deepEqual(
+      state.data.value.items.map(task => task.id),
+      [185, 184]
+    );
+    assert.equal(state.loading.value, false);
+  } finally {
+    f.close();
+  }
+});
+
+test("server search resets the page, preserves prior data on failure and ignores unmounted errors", async () => {
+  const f = await fixture();
+  const paths = [];
+  f.context.taskPage = path => {
+    paths.push(path);
+    return Promise.resolve(pageResult([205]));
+  };
+  try {
+    const state = f.mount(() => f.useTaskList({ poll: false }));
+    await tick();
+    state.page.value = 3;
+    await tick();
+    const pending = deferred();
+    f.context.taskPage = path => {
+      paths.push(path);
+      return pending.promise;
+    };
+    state.query.value = "Source 1";
+    await tick();
+    assert.equal(state.page.value, 1);
+    const refresh = state.refresh(true);
+    const params = new URLSearchParams(paths.at(-1).split("?")[1]);
+    assert.equal(params.get("q"), "Source 1");
+    assert.equal(params.get("offset"), "0");
+    pending.reject(new Error("offline page"));
+    await refresh;
+    assert.equal(state.failed.value, true);
+    assert.equal(state.data.value.items[0].id, 205);
+    assert.deepEqual(f.context.errors, []);
+    const late = deferred();
+    f.context.taskPage = () => late.promise;
+    const lateRefresh = state.refresh();
+    f.close();
+    late.reject(new Error("unmounted page"));
+    await lateRefresh;
+    assert.deepEqual(f.context.errors, []);
+  } finally {
+    f.close();
+  }
+});
+
+test("deleted last pages move to a valid server page rather than showing an empty dead end", async () => {
+  const f = await fixture();
+  const paths = [];
+  f.context.taskPage = path => {
+    paths.push(path);
+    const offset = Number(
+      new URLSearchParams(path.split("?")[1]).get("offset")
+    );
+    return Promise.resolve(
+      pageResult(offset ? [] : [10, 9], { offset, total: 10, has_more: false })
+    );
+  };
+  try {
+    const state = f.mount(() => f.useTaskList({ poll: false }));
+    await tick();
+    state.page.value = 8;
+    await tick();
+    await tick();
+    assert.equal(state.page.value, 1);
+    assert.equal(state.data.value.items[0].id, 10);
+    assert.equal(paths.length, 3);
+  } finally {
+    f.close();
+  }
+});
+
+test("a deep-linked old task stays selected outside the first page and remote picker results", async () => {
+  const f = await fixture();
+  f.context.route.query.task = "1";
+  const paths = [];
+  f.context.taskPage = path => {
+    paths.push(path);
+    const params = new URLSearchParams(path.split("?")[1]);
+    const selected = Number(params.get("selected_id"));
+    return Promise.resolve(
+      pageResult(params.get("q") ? [150] : [205, 204], {
+        selected:
+          selected === 1
+            ? { id: 1, source: "Old source", target: "Old target" }
+            : null
+      })
+    );
+  };
+  try {
+    const state = f.mount(f.useTaskDetails);
+    await tick();
+    assert.equal(state.id.value, 1);
+    assert.equal(state.data.value.task.id, 1);
+    assert.equal(
+      state.tasks.value.some(task => task.id === 1),
+      true
+    );
+    const picker = await f.picker({ modelValue: 1, tasks: state.tasks.value });
+    await tick();
+    picker.searchTasks("Source 150");
+    await tick();
+    await picker.refreshChoices();
+    await tick();
+    assert.deepEqual(
+      picker.options.map(task => task.id),
+      [1, 150]
+    );
+    assert.equal(
+      new URLSearchParams(paths.at(-1).split("?")[1]).get("selected_id"),
+      "1"
+    );
+    assert.equal(state.id.value, 1);
   } finally {
     f.close();
   }

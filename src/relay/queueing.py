@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
-import shutil
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
-from weakref import WeakValueDictionary
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -25,6 +23,15 @@ from relay.domain import (
     TextEntity,
 )
 from relay.models import DeliveryOperation, RelayBatch, RelayTask
+from relay.snapshot_storage import (
+    SnapshotDownloadStopped,
+    download_pool,
+    finish_safely,
+    snapshot_lock,
+    snapshot_storage,
+    storage_io,
+    write_snapshot_file,
+)
 
 TERMINAL_BATCH_STATUSES = (BatchStatus.SUCCESS, BatchStatus.SKIPPED)
 BLOCKING_BATCH_STATUSES = (
@@ -32,7 +39,6 @@ BLOCKING_BATCH_STATUSES = (
     BatchStatus.AMBIGUOUS,
     BatchStatus.UNSUPPORTED,
 )
-_snapshot_locks: WeakValueDictionary[tuple[Path, int], asyncio.Lock] = WeakValueDictionary()
 
 
 def batch_key(batch: MessageBatch) -> str:
@@ -145,20 +151,64 @@ async def materialize_batch(
     *,
     max_media_bytes: int = 2 * 1024 * 1024 * 1024,
     max_task_snapshot_bytes: int = 20 * 1024 * 1024 * 1024,
+    max_total_snapshot_bytes: int | None = 100 * 1024 * 1024 * 1024,
+    min_free_disk_bytes: int = 64 * 1024 * 1024,
+    max_concurrent_downloads: int = 2,
+    stop_event: asyncio.Event | None = None,
 ) -> MessageBatch:
     """Freeze text/entities/media at discovery so later source edits/deletes are irrelevant."""
-    # Live events and catch-up/gap scans can discover the same task concurrently. Protect
-    # both .part files and the task-wide disk budget while independent bindings stay parallel.
-    identity = (await asyncio.to_thread(snapshot_root.resolve), batch.task_id)
-    lock = _snapshot_locks.setdefault(identity, asyncio.Lock())
-    async with lock:
-        return await _materialize_batch_locked(
-            gateway,
-            batch,
-            snapshot_root,
-            max_media_bytes=max_media_bytes,
-            max_task_snapshot_bytes=max_task_snapshot_bytes,
-        )
+    if stop_event is not None and stop_event.is_set():
+        raise SnapshotDownloadStopped()
+    if not any(message.media is not None for message in batch.messages):
+        # Text has no disk side effects and must not initialize/scan a snapshot tree.
+        return MessageBatch(
+            batch.task_id,
+            batch.source_chat_id,
+            [replace(message, entities=list(message.entities)) for message in batch.messages],
+        ).ordered()
+    if (
+        max_media_bytes <= 0
+        or max_task_snapshot_bytes <= 0
+        or (max_total_snapshot_bytes is not None and max_total_snapshot_bytes <= 0)
+        or min_free_disk_bytes < 0
+        or max_concurrent_downloads <= 0
+    ):
+        raise ValueError("snapshot budget settings must be positive")
+
+    async def materialize() -> MessageBatch:
+        root = await storage_io(snapshot_root.resolve)
+        async with snapshot_lock(root, batch.task_id):
+            return await _materialize_batch_locked(
+                gateway,
+                batch,
+                root,
+                max_media_bytes=max_media_bytes,
+                max_task_snapshot_bytes=max_task_snapshot_bytes,
+                max_total_snapshot_bytes=max_total_snapshot_bytes,
+                min_free_disk_bytes=min_free_disk_bytes,
+                max_concurrent_downloads=max_concurrent_downloads,
+            )
+
+    if stop_event is None:
+        return await materialize()
+    operation = asyncio.create_task(materialize())
+    stopped = asyncio.create_task(stop_event.wait())
+    try:
+        done, _ = await asyncio.wait((operation, stopped), return_when=asyncio.FIRST_COMPLETED)
+        if operation in done:
+            return await operation
+        operation.cancel()
+        results = await finish_safely(asyncio.gather(operation, return_exceptions=True))
+        if isinstance(results[0], BaseException) and not isinstance(
+            results[0], asyncio.CancelledError
+        ):
+            raise results[0]
+        raise SnapshotDownloadStopped()
+    finally:
+        stopped.cancel()
+        if not operation.done():
+            operation.cancel()
+        await finish_safely(asyncio.gather(operation, stopped, return_exceptions=True))
 
 
 async def _materialize_batch_locked(
@@ -168,59 +218,64 @@ async def _materialize_batch_locked(
     *,
     max_media_bytes: int,
     max_task_snapshot_bytes: int,
+    max_total_snapshot_bytes: int | None,
+    min_free_disk_bytes: int,
+    max_concurrent_downloads: int,
 ) -> MessageBatch:
     frozen: list[SourceMessage] = []
     key = batch_key(batch).replace(":", "-")
     task_root = snapshot_root / str(batch.task_id)
     destination = task_root / key
-    current_task_bytes = (
-        sum(item.stat().st_size for item in task_root.rglob("*") if item.is_file())
-        if task_root.exists()
-        else 0
-    )
+    store = snapshot_storage(snapshot_root)
+    pool = download_pool(snapshot_root)
     for message in batch.ordered().messages:
         if message.media is None:
             frozen.append(replace(message, entities=list(message.entities)))
             continue
-        destination.mkdir(parents=True, exist_ok=True)
         suffix = mimetypes.guess_extension(message.media.mime_type or "") or ".bin"
         path = destination / f"{message.message_id}{suffix}"
-        if not path.exists():
-            # Existing snapshots already occupy current_task_bytes. Reusing a frozen
-            # member needs no new space and must not depend on later source edits.
-            expected = message.media.size_bytes
-            if expected is not None and expected > max_media_bytes:
-                raise ValueError(f"media {message.message_id} exceeds MAX_MEDIA_BYTES")
-            if expected is not None and current_task_bytes + expected > max_task_snapshot_bytes:
-                raise ValueError(f"task {batch.task_id} exceeds MAX_TASK_SNAPSHOT_BYTES")
-            if (
-                expected is not None
-                and shutil.disk_usage(snapshot_root).free < expected + 64 * 1024 * 1024
-            ):
-                raise OSError("insufficient free disk space for media snapshot")
-            downloader = getattr(gateway, "download_media_to", None)
-            if downloader is not None:
-                size = int(await downloader(message, path, max_media_bytes))
-            else:
-                data = await gateway.read_media_bytes(message)
-                if len(data) > max_media_bytes:
-                    raise ValueError(f"media {message.message_id} exceeds MAX_MEDIA_BYTES")
-                path.write_bytes(data)
-                size = len(data)
-            current_task_bytes += size
-            if current_task_bytes > max_task_snapshot_bytes:
-                path.unlink(missing_ok=True)
-                raise ValueError(f"task {batch.task_id} exceeds MAX_TASK_SNAPSHOT_BYTES")
-        else:
-            size = path.stat().st_size
-            if size > max_media_bytes:
-                raise ValueError(f"media {message.message_id} exceeds MAX_MEDIA_BYTES")
+        # The slot covers disk admission and download; cancellation of a waiter cannot
+        # strand a reservation. Independent bindings still share one global slot pool.
+        await pool.acquire(max_concurrent_downloads)
+        try:
+            try:
+                reservation = await storage_io(
+                    store.reserve,
+                    path,
+                    message.media.size_bytes,
+                    max_media_bytes,
+                    max_task_snapshot_bytes,
+                    max_total_snapshot_bytes,
+                    min_free_disk_bytes,
+                )
+                if reservation.reused:
+                    size = reservation.size
+                else:
+                    downloader = getattr(gateway, "download_media_to", None)
+                    if downloader is not None:
+                        await downloader(message, path, reservation.size)
+                    else:
+                        if message.media.size_bytes is None:
+                            raise ValueError("unknown media size requires a streaming downloader")
+                        data = await gateway.read_media_bytes(message)
+                        if len(data) > reservation.size:
+                            raise ValueError("media exceeds reserved snapshot budget")
+                        await storage_io(write_snapshot_file, path, data)
+                    size = (await storage_io(path.stat)).st_size
+                    if size > reservation.size:
+                        raise ValueError("media exceeds reserved snapshot budget")
+                    await storage_io(store.settle, path)
+            except BaseException:
+                await storage_io(store.settle, path, True)
+                raise
+        finally:
+            await finish_safely(pool.release())
         frozen.append(
             replace(
                 message,
                 media=MediaRef(
                     "snapshot",
-                    str(path.resolve()),
+                    str(path),
                     message.media.mime_type,
                     size,
                     [dict(item) for item in message.media.attributes],

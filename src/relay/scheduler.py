@@ -25,6 +25,7 @@ from relay.image_api import ImageApiError, can_edit_media
 from relay.models import DeliveryOperation, RelayBatch, RelayTask
 from relay.processing import AuthorizationDeliveryDenied, BatchProcessor
 from relay.queueing import BLOCKING_BATCH_STATUSES, BatchQueueRepository, batch_key, row_to_batch
+from relay.rate_limit import DeliveryPaused
 from relay.rules import ReplacementRule
 
 if TYPE_CHECKING:
@@ -208,6 +209,7 @@ class PersistentTaskScheduler:
                 await BatchQueueRepository(session).mark_sending(stored)
 
         try:
+            kwargs = {"stop_event": stop_event} if stop_event is not None else {}
             result = await self.processor.deliver(
                 task,
                 row_to_batch(row),
@@ -215,8 +217,9 @@ class PersistentTaskScheduler:
                 detector_rules,
                 durable_delivery=True,
                 prepared_batch=delivery_batch,
+                **kwargs,
             )
-        except AuthorizationDeliveryDenied as exc:
+        except (AuthorizationDeliveryDenied, DeliveryPaused) as exc:
             async with self.database.session() as session:
                 stored = await session.get(RelayBatch, row_id)
                 current_task = await session.get(RelayTask, task_id)
@@ -230,7 +233,11 @@ class PersistentTaskScheduler:
                     )
                     stored.status = BatchStatus.QUEUED
                     stored.sending_started_at = None
-                    stored.error_code = "AUTHORIZATION_BLOCKED"
+                    stored.error_code = (
+                        "AUTHORIZATION_BLOCKED"
+                        if isinstance(exc, AuthorizationDeliveryDenied)
+                        else "PAUSED_BEFORE_SEND"
+                    )
                     stored.error_detail = str(exc)
                     stored.attempt_count = max(0, stored.attempt_count - 1)
                     operation = await session.scalar(
@@ -239,9 +246,9 @@ class PersistentTaskScheduler:
                     if operation is not None:
                         operation.status = DeliveryOperationStatus.FAILED
                         operation.target_message_ids = None
-                        operation.error_detail = f"AUTHORIZATION_BLOCKED: 已在发送前阻止，{exc}"
+                        operation.error_detail = f"{stored.error_code}: 已在发送前阻止，{exc}"
                         operation.attempt_count = max(0, operation.attempt_count - 1)
-                if current_task is not None:
+                if current_task is not None and isinstance(exc, AuthorizationDeliveryDenied):
                     current_task.paused = True
                     current_task.status = TaskStatus.PAUSED
             return SchedulerResult.BLOCKED

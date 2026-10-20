@@ -899,6 +899,7 @@ async def test_web_guards_resume_retry_and_mode_before_mutations(environment, tm
             f"/admin/api/management/tasks/{task_id}/settings",
             json={
                 "mode": "history_and_live",
+                "revision": 1,
                 "history": pacing_payload(
                     HistoryPacing(mode=HistoryPacingMode.FIXED_INTERVAL, fixed_delay_seconds=9)
                 ),

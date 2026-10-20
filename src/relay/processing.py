@@ -16,7 +16,7 @@ from relay.domain import DetectionHit, MessageBatch
 from relay.image_api import ImageApiService
 from relay.models import Album, DetectionEvent, RelayTask
 from relay.queueing import batch_key
-from relay.rate_limit import AccountRateLimiter
+from relay.rate_limit import AccountRateLimiter, DeliveryPaused, wait_or_stop
 from relay.repositories import ProcessingRepository
 from relay.rules import (
     ReplacementRule,
@@ -81,6 +81,7 @@ class BatchProcessor:
         *,
         durable_delivery: bool = False,
         prepared_batch: MessageBatch | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> list[int] | FilteredBatch | None:
         batch.ordered()
         try:
@@ -158,7 +159,7 @@ class BatchProcessor:
             except Exception as exc:
                 await log.aerror("detection_notification_failed", error=type(exc).__name__)
 
-        return await self._send_authorized(task, batch, transformed, durable_delivery)
+        return await self._send_authorized(task, batch, transformed, durable_delivery, stop_event)
 
     async def _send_authorized(
         self,
@@ -166,6 +167,7 @@ class BatchProcessor:
         batch: MessageBatch,
         transformed: MessageBatch,
         durable_delivery: bool,
+        stop_event: asyncio.Event | None = None,
     ) -> list[int] | None:
         key = batch_key(batch)
         decision = await reserve_delivery(
@@ -177,8 +179,10 @@ class BatchProcessor:
         if not decision.allowed:
             raise AuthorizationDeliveryDenied(decision.reason)
         try:
-            result = await self._send_attempts(task, batch, transformed, durable_delivery)
-        except AuthorizationDeliveryDenied:
+            result = await self._send_attempts(
+                task, batch, transformed, durable_delivery, stop_event
+            )
+        except (AuthorizationDeliveryDenied, DeliveryPaused):
             await finish_delivery(
                 self.database, task.id, key, success=False, confirmed_not_delivered=True
             )
@@ -197,12 +201,16 @@ class BatchProcessor:
         batch: MessageBatch,
         transformed: MessageBatch,
         durable_delivery: bool,
+        stop_event: asyncio.Event | None = None,
     ) -> list[int] | None:
         for attempt in range(1, self.settings.max_retry_attempts + 1):
             processing_marked = False
             while True:
                 try:
-                    await self.rate_limiter.wait()
+                    if stop_event is None:
+                        await self.rate_limiter.wait()
+                    else:
+                        await self.rate_limiter.wait(stop_event)
                     allowance = await reserve_delivery(
                         self.database,
                         task.id,
@@ -215,6 +223,8 @@ class BatchProcessor:
                         async with self.database.session() as session:
                             await ProcessingRepository(session).mark_processing(batch)
                         processing_marked = True
+                    if stop_event is not None and stop_event.is_set():
+                        raise DeliveryPaused("已在发送前安全停止")
                     target_ids = await self.gateway.send_batch(task.target_chat_id, transformed)
                     if len(target_ids) != len(transformed.messages):
                         mismatch = DeliveryInvariantError(
@@ -238,13 +248,13 @@ class BatchProcessor:
                         target_ids=target_ids,
                     )
                     return target_ids
-                except AuthorizationDeliveryDenied:
+                except (AuthorizationDeliveryDenied, DeliveryPaused):
                     raise
                 except FloodWait as exc:
                     # Server-mandated waiting is not a failed attempt. Stay in this inner loop.
                     await log.awarning("flood_wait", task_id=task.id, seconds=exc.seconds)
                     await self.rate_limiter.flood_wait(exc.seconds)
-                    await asyncio.sleep(exc.seconds + 1)
+                    await wait_or_stop(exc.seconds + 1, stop_event)
                     continue
                 except DeliveryInvariantError as exc:
                     await self._final_failure(task.id, batch, exc)
@@ -276,7 +286,7 @@ class BatchProcessor:
                         delay=delay,
                         error=type(exc).__name__,
                     )
-                    await asyncio.sleep(delay)
+                    await wait_or_stop(delay, stop_event)
                     break
         return None
 

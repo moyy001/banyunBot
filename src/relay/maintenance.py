@@ -13,6 +13,7 @@ from relay.domain import BatchStatus
 from relay.image_api import cleanup_image_api_cache
 from relay.models import AuditLog, BotConversation, DetectionEvent, RelayAuditRun, RelayBatch
 from relay.repositories import MaintenanceRepository, ProcessingRepository, affected_rows
+from relay.snapshot_storage import snapshot_storage
 
 log = structlog.get_logger()
 
@@ -21,6 +22,8 @@ class MaintenanceService:
     def __init__(self, database: Database, settings: Settings) -> None:
         self.database = database
         self.settings = settings
+        self.last_success_at: datetime | None = None
+        self.last_error: str | None = None
 
     async def startup_recover(self) -> int:
         cutoff = datetime.now(UTC) - timedelta(minutes=self.settings.stale_processing_minutes)
@@ -34,9 +37,12 @@ class MaintenanceService:
         while True:
             try:
                 await self._cycle()
+                self.last_error = None
+                self.last_success_at = datetime.now(UTC)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self.last_error = type(exc).__name__
                 await log.aerror(
                     "maintenance_cycle_failed",
                     error=f"{type(exc).__name__}: {exc}",
@@ -114,6 +120,7 @@ class MaintenanceService:
         rows: list[tuple[int, list[dict[str, object]]]], snapshot_root: Path
     ) -> int:
         root = snapshot_root.resolve()
+        store = snapshot_storage(root)
         purged = 0
         for _, payload in rows:
             for item in payload:
@@ -124,8 +131,12 @@ class MaintenanceService:
                 if candidate == root or root not in candidate.parents:
                     continue
                 try:
-                    candidate.unlink(missing_ok=False)
+                    deleted = store.purge(candidate)
                 except FileNotFoundError:
+                    continue
+                except ValueError:
+                    continue
+                if not deleted:
                     continue
                 purged += 1
                 parent = candidate.parent

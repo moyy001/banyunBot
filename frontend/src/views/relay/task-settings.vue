@@ -8,6 +8,7 @@ import TaskPicker from "./TaskPicker.vue";
 import PacingFields from "./PacingFields.vue";
 import { pacingRequest } from "./pacingForm";
 const saving = ref(false);
+const configurationConflict = ref(false);
 const router = useRouter();
 const {
   tasks,
@@ -24,6 +25,7 @@ const {
 const savedMode = ref("");
 const savedTask = ref<any>();
 watch(data, value => {
+  configurationConflict.value = false;
   savedMode.value = value?.task.mode || "";
   savedTask.value = value ? JSON.parse(JSON.stringify(value.task)) : undefined;
 });
@@ -53,20 +55,34 @@ async function save() {
       `management/tasks/${taskId}/settings`,
       payload
     );
+    payload.revision = result.revision ?? payload.revision;
     savedMode.value = payload.mode;
     savedTask.value = JSON.parse(JSON.stringify(payload));
     Object.assign(data.value.task, {
+      revision: payload.revision,
       history: payload.history,
       live: payload.live
     });
-    ElMessage.success(
-      `任务 #${taskId} 的策略已保存，暂停中的任务仍需手动开始。`
-    );
+    if (result.reload_pending)
+      ElMessage.warning(
+        `任务 #${taskId} 配置已保存，但运行重载未完成，任务已暂停。请检查后手动恢复。`
+      );
+    else
+      ElMessage.success(
+        `任务 #${taskId} 的策略已保存，暂停中的任务仍需手动开始。`
+      );
     if (result.bot_sync?.failed)
       ElMessage.warning("Bot 按钮暂未同步成功，可在 Bot 管理中重试");
     markSaved();
     await load();
   } catch (error) {
+    if (
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === "configuration_changed"
+    )
+      configurationConflict.value = true;
     if (error !== "cancel" && error !== "close") notifyError(error);
   } finally {
     saving.value = false;
@@ -86,6 +102,13 @@ async function save() {
       :busy="saving"
       @refresh="load"
       @discard="discard"
+    />
+    <el-alert
+      v-if="configurationConflict"
+      type="warning"
+      :closable="false"
+      title="其他页面或 Bot 已修改配置。你的草稿仍保留；请先放弃修改并刷新最新配置，再重新应用需要的更改。"
+      class="mb-4"
     />
     <el-form
       v-if="data"

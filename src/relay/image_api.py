@@ -26,6 +26,7 @@ from relay.config import Settings
 from relay.db import Database
 from relay.domain import DetectionHit, MediaRef, MessageBatch, SourceMessage
 from relay.models import DetectorRule
+from relay.snapshot_storage import save_cache_bytes, save_snapshot_bytes
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
@@ -111,21 +112,6 @@ def _write_json(path: Path, value: object) -> None:
 async def _save_json(path: Path, value: object) -> None:
     # Keep the store lock until the write finishes, even if its caller is cancelled.
     operation = asyncio.create_task(asyncio.to_thread(_write_json, path, value))
-    try:
-        await asyncio.shield(operation)
-    except asyncio.CancelledError:
-        await operation
-        raise
-
-
-async def _save_bytes(path: Path, data: bytes) -> None:
-    def write() -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_bytes(data)
-        temporary.replace(path)
-
-    operation = asyncio.create_task(asyncio.to_thread(write))
     try:
         await asyncio.shield(operation)
     except asyncio.CancelledError:
@@ -276,6 +262,7 @@ def _restore_size(data: bytes, dimensions: tuple[int, int]) -> bytes:
 class ImageApiService:
     def __init__(self, database: Database, settings: Settings) -> None:
         self.database = database
+        self.settings = settings
         self.store = ImageApiStore(settings)
         self.root = settings.media_snapshot_dir / ".image-api"
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -401,7 +388,12 @@ class ImageApiService:
                     raise ValueError
             except (KeyError, IndexError, TypeError, ValueError) as exc:
                 raise ImageApiError("OCR API 返回格式错误") from exc
-            await _save_json(path, {"text": text})
+            await save_cache_bytes(
+                self.settings.media_snapshot_dir,
+                path,
+                json.dumps({"text": text}, ensure_ascii=False).encode("utf-8"),
+                min_free_disk_bytes=self.settings.snapshot_min_free_bytes,
+            )
             return text
 
     async def rules(self, task_id: int) -> list[dict[str, object]]:
@@ -494,7 +486,12 @@ class ImageApiService:
                 edited = await asyncio.to_thread(
                     _restore_size, await self._download(url, options), dimensions
                 )
-                await _save_bytes(path, edited)
+                await save_cache_bytes(
+                    self.settings.media_snapshot_dir,
+                    path,
+                    edited,
+                    min_free_disk_bytes=self.settings.snapshot_min_free_bytes,
+                )
         checked = await self.recognize(edited, options)
         warning = ""
         for rule in matched:
@@ -540,11 +537,24 @@ class ImageApiService:
             data = await asyncio.to_thread(source_path.read_bytes)
             result = await self.process(data, rules)
             if result["edited"]:
-                original_path = Path(str(media.value))
-                edited_path = original_path.with_name(
-                    original_path.stem + "-" + result["path"].stem[:20] + "-edited.png"
+                # Persist immutable outputs under the owning task, including legacy
+                # sources that were saved outside its numeric snapshot directory.
+                digest = hashlib.sha256(result["image"]).hexdigest()
+                edited_path = (
+                    self.settings.media_snapshot_dir
+                    / str(batch.task_id)
+                    / "image-edits"
+                    / f"{message.message_id}-{digest}.png"
                 )
-                await _save_bytes(edited_path, result["image"])
+                await save_snapshot_bytes(
+                    self.settings.media_snapshot_dir,
+                    batch.task_id,
+                    edited_path,
+                    result["image"],
+                    max_task_snapshot_bytes=self.settings.max_task_snapshot_bytes,
+                    max_total_snapshot_bytes=self.settings.max_total_snapshot_bytes,
+                    min_free_disk_bytes=self.settings.snapshot_min_free_bytes,
+                )
                 attributes = [dict(item) for item in media.attributes]
                 for attribute in attributes:
                     if attribute.get("kind") == "DocumentAttributeFilename":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import cast
 
 from aiogram import Bot, Dispatcher
@@ -26,6 +27,7 @@ from relay.notifier import BotNotifier
 from relay.processing import BatchProcessor
 from relay.rate_limit import AccountRateLimiter
 from relay.reconciliation import RelayReconciler
+from relay.runtime_health import RuntimeHealth, guarded
 from relay.startup import StartupChecker
 from relay.supervisor import RelaySupervisor
 from relay.telegram_gateway import TelethonGateway
@@ -118,6 +120,9 @@ async def run() -> None:
         gap_scan_interval_seconds=settings.gap_scan_interval_seconds,
         max_media_bytes=settings.max_media_bytes,
         max_task_snapshot_bytes=settings.max_task_snapshot_bytes,
+        max_total_snapshot_bytes=settings.max_total_snapshot_bytes,
+        min_free_disk_bytes=settings.snapshot_min_free_bytes,
+        max_concurrent_downloads=settings.snapshot_download_concurrency,
     )
     admin_web = AdminWebService(
         database,
@@ -152,10 +157,12 @@ async def run() -> None:
     )
 
     maintenance = MaintenanceService(database, settings)
+    health = RuntimeHealth(settings.health_file)
     maintenance_task: asyncio.Task[None] | None = None
     polling_task: asyncio.Task[None] | None = None
     menu_task: asyncio.Task[None] | None = None
     try:
+        health.start()
         await database.acquire_instance_lock()
         await notifier.start()
         await account_pool.connect()
@@ -168,16 +175,32 @@ async def run() -> None:
             ),
             name="relay-admin-bot",
         )
+        health.components.update(bot_polling=polling_task, bot_menu=menu_task)
+        if health.task is not None:
+            health.components["health_publisher"] = health.task
         if not account_pool.has_reader:
-            settings.health_file.parent.mkdir(parents=True, exist_ok=True)
-            settings.health_file.touch()
-            await account_pool.wait_until_ready()
-        await StartupChecker(settings, database, gateway).run()
+            health.state = "waiting_account"
+            health.publish()
+            await guarded(account_pool.wait_until_ready(), health.components)
+        health.state = "initializing"
+        health.publish()
+        await guarded(StartupChecker(settings, database, gateway).run(), health.components)
         await maintenance.startup_recover()
         await supervisor.start()
         maintenance_task = asyncio.create_task(maintenance.run(), name="relay-maintenance")
-        await polling_task
+        health.components["maintenance"] = maintenance_task
+        health.readiness_checks["maintenance"] = lambda: (
+            maintenance.last_error is None
+            and (
+                datetime.now(UTC) - (maintenance.last_success_at or health.started_at)
+            ).total_seconds()
+            <= settings.maintenance_interval_seconds * 3
+        )
+        health.state = "ready"
+        health.publish()
+        await guarded(asyncio.Future(), health.components)
     finally:
+        await health.close()
         if menu_task is not None:
             menu_task.cancel()
             await asyncio.gather(menu_task, return_exceptions=True)

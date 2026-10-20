@@ -38,6 +38,9 @@ cp "$PROJECT_DIR/.env" "$WORK/config.env"
 printf 'telegram-relay-full-v1\n' > "$WORK/FORMAT"
 (cd "$WORK" && sha256sum database.dump volumes.tar config.env FORMAT > SHA256SUMS)
 mv -- "$WORK" "$OUT"
+if [ -n "${RELAY_BACKUP_RECEIPT:-}" ]; then
+  printf '%s\n' "$OUT" > "$RELAY_BACKUP_RECEIPT"
+fi
 printf '完整备份完成：%s\n' "$OUT"
 printf '包含数据库、媒体快照、账号 Session、Logo 模板和环境配置；请保存在受控位置。\n'
 

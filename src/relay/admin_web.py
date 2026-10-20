@@ -13,7 +13,7 @@ from typing import Any
 
 import structlog
 from aiohttp import web
-from sqlalchemy import func, select
+from sqlalchemy import case, func, or_, select
 
 from relay.account_pool import WebAccountLoginService
 from relay.audit_labels import (
@@ -40,6 +40,7 @@ from relay.queueing import BatchQueueRepository
 from relay.reconciliation import RelayReconciler
 from relay.repositories import ProcessingRepository
 from relay.rules import CustomEmojiInvariantError, InvalidRule
+from relay.runtime_health import read_health
 from relay.supervisor import RelaySupervisor
 
 log = structlog.get_logger()
@@ -276,7 +277,20 @@ def create_admin_app(
     )
 
     async def health(_: web.Request) -> web.Response:
-        return web.json_response({"status": "ok", "service": "telegram-relay-admin"})
+        value = (
+            read_health(settings.health_file, max(90, settings.maintenance_interval_seconds * 3))
+            if settings
+            else {"live": True, "ready": False, "state": "http_only"}
+        )
+        return web.json_response(
+            {
+                "status": "ok" if value["live"] else "unhealthy",
+                "service": "telegram-relay-admin",
+                "ready": value["ready"],
+                "state": value["state"],
+            },
+            status=200 if value["live"] else 503,
+        )
 
     async def login_page(request: web.Request) -> web.Response:
         frontend = frontend_page(request)
@@ -538,6 +552,41 @@ def create_admin_app(
             payload = overview_cache[1]
         return web.json_response(payload)
 
+    async def tasks_list(request: web.Request) -> web.Response:
+        try:
+            offset = int(request.query.get("offset", "0"))
+            limit = int(request.query.get("limit", "20"))
+            selected_id = int(request.query.get("selected_id", "0"))
+            query = request.query.get("q", "").strip()
+            status = request.query.get("status", "")
+            if (
+                not 0 <= offset <= 10_000_000
+                or not 1 <= limit <= 100
+                or not 0 <= selected_id <= 9_223_372_036_854_775_807
+                or len(query) > 128
+                or (status and status not in {item.value for item in TaskStatus})
+            ):
+                raise ValueError("invalid pagination")
+        except ValueError:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "任务分页参数无效，请检查页码、搜索词和状态",
+                    "code": "invalid_task_page",
+                },
+                status=400,
+            )
+        return web.json_response(
+            await _task_page_payload(
+                database,
+                offset=offset,
+                limit=limit,
+                query=query,
+                status=status,
+                selected_id=selected_id,
+            )
+        )
+
     async def task_action(request: web.Request) -> web.Response:
         nonlocal overview_cache
         try:
@@ -620,8 +669,9 @@ def create_admin_app(
                 )
             result["task"] = after
             overview_cache = None
-            if bot_menu is not None:
-                result["bot_sync"] = await bot_menu.synchronize(task_id=task_id)
+            # Control and audit are committed. The supervised periodic menu service
+            # refreshes tracked cards; Telegram edits must not hold this response.
+            result["bot_sync"] = {"pending": bool(bot_menu)}
         return web.json_response(result)
 
     async def tools_page(request: web.Request) -> web.Response:
@@ -710,6 +760,7 @@ def create_admin_app(
     app.router.add_post("/admin/api/accounts/login/cancel", account_login_cancel)
     app.router.add_post("/admin/api/accounts/{account_id}/toggle", account_toggle)
     app.router.add_get("/admin/api/overview", overview)
+    app.router.add_get("/admin/api/tasks", tasks_list)
     from relay.admin_management import register_management_routes
 
     def invalidate_overview() -> None:
@@ -734,6 +785,137 @@ def create_admin_app(
     register_channel_routes(app, database, gateway, settings, invalidate=invalidate_overview)
     app.router.add_post("/admin/api/tasks/{task_id}/{action}", task_action)
     return app
+
+
+def _task_item(
+    task: RelayTask, counts: dict[str, int], audit: RelayAuditRun | None
+) -> dict[str, object]:
+    total = sum(counts.values())
+    success = counts.get(BatchStatus.SUCCESS.value, 0)
+    return {
+        "id": task.id,
+        "source": task.source_title,
+        "target": task.target_title,
+        "status": _enum_value(task.status),
+        "status_label": _label(_TASK_LABELS, task.status),
+        "phase": _enum_value(task.phase),
+        "phase_label": _label(_PHASE_LABELS, task.phase),
+        "mode": _enum_value(task.relay_mode),
+        "mode_label": _label(_MODE_LABELS, task.relay_mode),
+        "paused": task.paused,
+        "failure_count": task.failure_count,
+        "source_cursor": task.delivery_cursor,
+        "source_highwater": task.discovered_highwater,
+        "batches": {
+            "total": total,
+            "success": success,
+            "pending": counts.get(BatchStatus.QUEUED.value, 0)
+            + counts.get(BatchStatus.SENDING.value, 0),
+            "failed": counts.get(BatchStatus.FAILED.value, 0)
+            + counts.get(BatchStatus.AMBIGUOUS.value, 0)
+            + counts.get(BatchStatus.UNSUPPORTED.value, 0),
+        },
+        "audit": (
+            {
+                "status": _enum_value(audit.status),
+                "status_label": audit_status_label(audit.status),
+                "issues": len(audit.issues),
+                "completed_at": _iso(audit.completed_at),
+            }
+            if audit is not None
+            else None
+        ),
+        "updated_at": _iso(task.updated_at),
+    }
+
+
+async def _task_page_payload(
+    database: Database,
+    *,
+    offset: int,
+    limit: int,
+    query: str = "",
+    status: str = "",
+    selected_id: int = 0,
+) -> dict[str, object]:
+    # The DB filters and slices first; aggregates are bounded to this page (+ one pin).
+    criteria = []
+    if query:
+        matches = [
+            RelayTask.source_title.icontains(query, autoescape=True),
+            RelayTask.target_title.icontains(query, autoescape=True),
+        ]
+        if query.isascii() and query.isdecimal() and len(query) <= 19:
+            number = int(query)
+            if number <= 9_223_372_036_854_775_807:
+                matches.append(RelayTask.id == number)
+        criteria.append(or_(*matches))
+    if status:
+        effective_status = case(
+            (RelayTask.status.in_([TaskStatus.ERROR, TaskStatus.COMPLETED]), RelayTask.status),
+            (RelayTask.paused.is_(True), TaskStatus.PAUSED.value),
+            else_=RelayTask.status,
+        )
+        criteria.append(effective_status == status)
+    async with database.session() as session:
+        total = int(
+            await session.scalar(select(func.count()).select_from(RelayTask).where(*criteria)) or 0
+        )
+        tasks = list(
+            await session.scalars(
+                select(RelayTask)
+                .where(*criteria)
+                .order_by(RelayTask.id.desc())
+                .offset(offset)
+                .limit(limit)
+            )
+        )
+        selected = await session.get(RelayTask, selected_id) if selected_id else None
+        task_ids = [task.id for task in tasks]
+        if selected is not None and selected.id not in task_ids:
+            task_ids.append(selected.id)
+        counts: dict[int, dict[str, int]] = {}
+        latest: dict[int, RelayAuditRun] = {}
+        if task_ids:
+            rows = await session.execute(
+                select(RelayBatch.task_id, RelayBatch.status, func.count())
+                .where(RelayBatch.task_id.in_(task_ids))
+                .group_by(RelayBatch.task_id, RelayBatch.status)
+            )
+            for task_id, batch_status, count in rows:
+                counts.setdefault(int(task_id), {})[_enum_value(batch_status)] = int(count)
+            ranked = (
+                select(
+                    RelayAuditRun.id,
+                    func.row_number()
+                    .over(
+                        partition_by=RelayAuditRun.task_id,
+                        order_by=(RelayAuditRun.created_at.desc(), RelayAuditRun.id.desc()),
+                    )
+                    .label("position"),
+                )
+                .where(RelayAuditRun.task_id.in_(task_ids))
+                .subquery()
+            )
+            audits = await session.scalars(
+                select(RelayAuditRun)
+                .join(ranked, RelayAuditRun.id == ranked.c.id)
+                .where(ranked.c.position == 1)
+            )
+            latest = {audit.task_id: audit for audit in audits}
+    return {
+        "generated_at": datetime.now(UTC).isoformat(),
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(tasks) < total,
+        "items": [_task_item(task, counts.get(task.id, {}), latest.get(task.id)) for task in tasks],
+        "selected": (
+            _task_item(selected, counts.get(selected.id, {}), latest.get(selected.id))
+            if selected is not None
+            else None
+        ),
+    }
 
 
 async def _overview_payload(
@@ -835,45 +1017,7 @@ async def _overview_payload(
     task_items: list[dict[str, object]] = []
     for task in tasks:
         counts = batches.get(task.id, {})
-        total = sum(counts.values())
-        success = counts.get(BatchStatus.SUCCESS.value, 0)
-        task_items.append(
-            {
-                "id": task.id,
-                "source": task.source_title,
-                "target": task.target_title,
-                "status": _enum_value(task.status),
-                "status_label": _label(_TASK_LABELS, task.status),
-                "phase": _enum_value(task.phase),
-                "phase_label": _label(_PHASE_LABELS, task.phase),
-                "mode": _enum_value(task.relay_mode),
-                "mode_label": _label(_MODE_LABELS, task.relay_mode),
-                "paused": task.paused,
-                "failure_count": task.failure_count,
-                "source_cursor": task.delivery_cursor,
-                "source_highwater": task.discovered_highwater,
-                "batches": {
-                    "total": total,
-                    "success": success,
-                    "pending": counts.get(BatchStatus.QUEUED.value, 0)
-                    + counts.get(BatchStatus.SENDING.value, 0),
-                    "failed": counts.get(BatchStatus.FAILED.value, 0)
-                    + counts.get(BatchStatus.AMBIGUOUS.value, 0)
-                    + counts.get(BatchStatus.UNSUPPORTED.value, 0),
-                },
-                "audit": (
-                    {
-                        "status": _enum_value(latest_audit[task.id].status),
-                        "status_label": audit_status_label(latest_audit[task.id].status),
-                        "issues": len(latest_audit[task.id].issues),
-                        "completed_at": _iso(latest_audit[task.id].completed_at),
-                    }
-                    if task.id in latest_audit
-                    else None
-                ),
-                "updated_at": _iso(task.updated_at),
-            }
-        )
+        task_items.append(_task_item(task, counts, latest_audit.get(task.id)))
 
     return {
         "generated_at": datetime.now(UTC).isoformat(),

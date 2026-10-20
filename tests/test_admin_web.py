@@ -129,7 +129,14 @@ class FakeSupervisor:
     async def activate_task(self, task_id: int) -> None:
         self.activated.append(task_id)
 
-    async def pause_task(self, task_id: int, *, persist: bool = True) -> None:
+    async def pause_task(
+        self,
+        task_id: int,
+        *,
+        persist: bool = True,
+        invalidate_configuration: bool = True,
+        expected_generation: int | None = None,
+    ) -> None:
         if persist:
             async with self.database.session() as session:
                 task = await session.get(RelayTask, task_id)
@@ -366,6 +373,7 @@ async def test_web_settings_rules_notifications_share_persisted_bot_state(databa
             base + "/settings",
             json={
                 "mode": "history_and_live",
+                "revision": 1,
                 "history": {
                     **pacing_payload(ORIGINAL_PACING),
                     "mode": "fixed_interval",
@@ -654,6 +662,7 @@ async def test_web_mode_switch_discards_only_unsent_pre_switch_content(database)
             f"/admin/api/management/tasks/{task.id}/settings",
             json={
                 "mode": "live_only",
+                "revision": 1,
                 "history": pacing_payload(ORIGINAL_PACING),
                 "live": pacing_payload(IMMEDIATE_PACING),
             },
@@ -1330,5 +1339,49 @@ async def test_preview_manual_draft_and_not_found(database) -> None:
             headers={"X-Relay-CSRF": csrf},
         )
         assert response.status == 404
+    finally:
+        await client.close()
+
+
+async def test_web_rejects_stale_revision_without_overwriting_latest_settings(database):
+    task = await create_task(database)
+    client = await client_for(database)
+    try:
+        await login(client)
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        base = f"/admin/api/management/tasks/{task.id}"
+        original = (await (await client.get(base)).json())["task"]
+        first = {
+            **original,
+            "history": {**original["history"], "mode": "fixed_interval", "fixed_delay_seconds": 30},
+        }
+        saved = await client.post(base + "/settings", json=first, headers=headers)
+        assert saved.status == 200
+        assert (await saved.json())["revision"] == original["revision"] + 1
+        stale = {
+            **original,
+            "history": {**original["history"], "mode": "fixed_interval", "fixed_delay_seconds": 5},
+        }
+        rejected = await client.post(base + "/settings", json=stale, headers=headers)
+        assert rejected.status == 409
+        assert (await rejected.json())["code"] == "configuration_changed"
+        current = (await (await client.get(base)).json())["task"]
+        assert current["history"]["fixed_delay_seconds"] == 30
+    finally:
+        await client.close()
+
+
+async def test_web_requires_revision_for_a_valid_settings_write(database):
+    task = await create_task(database)
+    client = await client_for(database)
+    try:
+        await login(client)
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        base = f"/admin/api/management/tasks/{task.id}"
+        original = (await (await client.get(base)).json())["task"]
+        payload = {key: value for key, value in original.items() if key != "revision"}
+        rejected = await client.post(base + "/settings", json=payload, headers=headers)
+        assert rejected.status == 409
+        assert (await (await client.get(base)).json())["task"] == original
     finally:
         await client.close()

@@ -69,7 +69,7 @@ from relay.repositories import MaintenanceRepository, ProcessingRepository
 from relay.rules import ReplacementRule, apply_replacements, validate_rule
 from relay.supervisor import RelaySupervisor
 from relay.task_service import TaskApplicationService, TaskValidationError
-from relay.task_settings import change_relay_mode
+from relay.task_settings import apply_task_configuration, change_relay_mode
 
 
 class AdminOnly(BaseFilter):
@@ -551,30 +551,11 @@ def build_router(
         await callback.answer()
 
     async def save_history_pacing(task_id: int, pacing: HistoryPacing) -> bool:
-        pacing.validated()
-        async with database.session() as session:
-            task = await session.get(RelayTask, task_id)
-            if task is None:
-                return False
-            task.history_pacing_mode = pacing.mode
-            task.history_speed_factor = pacing.speed_factor
-            task.history_min_delay_seconds = pacing.min_delay_seconds
-            task.history_max_delay_seconds = pacing.max_delay_seconds
-            task.history_fixed_delay_seconds = pacing.fixed_delay_seconds
-        await refresh_if_running(database, supervisor, task_id)
+        await apply_task_configuration(database, gateway, supervisor, task_id, history=pacing)
         return True
 
     async def save_live_pacing(task_id: int, pacing: HistoryPacing) -> bool:
-        pacing.validated()
-        async with database.session() as session:
-            task = await session.get(RelayTask, task_id)
-            if task is None:
-                return False
-            task.live_pacing_mode = pacing.mode
-            task.live_fixed_delay_seconds = pacing.fixed_delay_seconds
-            task.live_random_min_seconds = pacing.min_delay_seconds
-            task.live_random_max_seconds = pacing.max_delay_seconds
-        await supervisor.wake_task(task_id)
+        await apply_task_configuration(database, gateway, supervisor, task_id, live=pacing)
         return True
 
     @router.message(CommandStart())
@@ -2780,11 +2761,12 @@ def build_router(
         desired_pause = (callback.data or "").startswith("task:pause_set:")
         if not desired_pause and not await require_reader(callback):
             return
-        if task.paused != desired_pause:
-            if desired_pause:
-                await supervisor.pause_task(task_id)
-            else:
-                await supervisor.resume_task(task_id)
+        # An explicit button press is a new control intent even when an older
+        # configuration operation has temporarily put the task in this state.
+        if desired_pause:
+            await supervisor.pause_task(task_id)
+        else:
+            await supervisor.resume_task(task_id)
         card = await task_card(database, task_id)
         if card:
             await show_event(callback, card[0], task_keyboard(card[1]))

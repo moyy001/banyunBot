@@ -39,7 +39,11 @@ from relay.queueing import BatchQueueRepository
 from relay.rules import ReplacementRule, validate_rule
 from relay.supervisor import RelaySupervisor
 from relay.task_service import TaskApplicationService
-from relay.task_settings import change_relay_mode
+from relay.task_settings import (
+    ConfigurationApplyError,
+    ConfigurationConflict,
+    apply_task_configuration,
+)
 
 
 def register_management_routes(
@@ -105,6 +109,27 @@ def register_management_routes(
     ) -> web.StreamResponse:
         try:
             return await handler(request)
+        except ConfigurationConflict as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "code": "configuration_changed",
+                    "revision": exc.revision,
+                },
+                status=409,
+            )
+        except ConfigurationApplyError as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "code": "configuration_not_applied",
+                    "applied": False,
+                    "paused": True,
+                },
+                status=503,
+            )
         except (ValueError, KeyError, TypeError) as exc:
             return web.json_response({"ok": False, "error": str(exc)[:240]}, status=400)
         except IntegrityError:
@@ -208,6 +233,7 @@ def register_management_routes(
                     "target": item.target_title,
                     "mode": item.relay_mode.value,
                     "paused": item.paused,
+                    "revision": item.version,
                     "history": pacing_payload(pacing_from_task(item)),
                     "live": pacing_payload(pacing_from_live_task(item)),
                 },
@@ -270,31 +296,30 @@ def register_management_routes(
         task_id, value = await task(request), await body(request)
         mode = RelayMode(value["mode"])
         history, live = pacing(value["history"]), pacing(value["live"])
-        async with locks.setdefault(task_id, asyncio.Lock()):
-            mode_changed = False
-            async with database.session() as session:
-                item = await session.get(RelayTask, task_id)
-                assert item is not None
-                mode_changed = item.relay_mode != mode
-                if mode_changed and (gateway is None or not getattr(gateway, "has_reader", True)):
-                    raise fail("请先登录搬运账号，再切换搬运模式")
-                item.history_pacing_mode = history.mode
-                item.history_speed_factor = history.speed_factor
-                item.history_min_delay_seconds = history.min_delay_seconds
-                item.history_max_delay_seconds = history.max_delay_seconds
-                item.history_fixed_delay_seconds = history.fixed_delay_seconds
-                item.live_pacing_mode = live.mode
-                item.live_fixed_delay_seconds = live.fixed_delay_seconds
-                item.live_random_min_seconds = live.min_delay_seconds
-                item.live_random_max_seconds = live.max_delay_seconds
-            if mode_changed:
-                if gateway is None:
-                    raise fail("搬运账号未连接")
-                await change_relay_mode(database, gateway, supervisor, task_id, mode)
-            else:
-                await refresh_if_running(database, supervisor, task_id)
-            await supervisor.wake_task(task_id)
-            return web.json_response(await changed(task_id, "settings"))
+        revision = value.get("revision")
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "配置缺少版本，请刷新页面后重试；你的草稿仍保留",
+                    "code": "configuration_changed",
+                },
+                status=409,
+            )
+        result = await apply_task_configuration(
+            database,
+            gateway,
+            supervisor,
+            task_id,
+            mode=mode,
+            history=history,
+            live=live,
+            expected_revision=revision,
+        )
+        # Audit is already committed by the application service. Telegram menu editing
+        # remains on its periodic synchronization path, not this save's critical path.
+        invalidate()
+        return web.json_response({"ok": True, "bot_sync": {"pending": bool(menu)}, **result})
 
     async def notifications(request: web.Request) -> web.Response:
         task_id, value = await task(request), await body(request)

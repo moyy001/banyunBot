@@ -1,14 +1,25 @@
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { useOverview } from "./useOverview";
+import { useTaskList } from "./useOverview";
 
 const selectedTask = ref<number>();
 
 export function useTaskSelection(options: { canLeave?: () => boolean } = {}) {
   const route = useRoute();
   const router = useRouter();
-  const { data: overview, loading, failed, refresh } = useOverview();
-  const tasks = computed(() => overview.value?.tasks || []);
+  const { data, loading, failed, refresh } = useTaskList({
+    selectedId: () =>
+      route.query.task !== undefined
+        ? Number(route.query.task)
+        : selectedTask.value
+  });
+  const tasks = computed(() => {
+    const values = data.value?.items || [];
+    const pinned = data.value?.selected;
+    return pinned && !values.some(task => task.id === pinned.id)
+      ? [pinned, ...values]
+      : values;
+  });
   const current = ref<number>();
   function select(value: number | undefined, fromLink = false) {
     if (value === current.value) return;
@@ -23,27 +34,20 @@ export function useTaskSelection(options: { canLeave?: () => boolean } = {}) {
     set: value => select(value)
   });
   watch(
-    tasks,
-    values => {
-      if (!overview.value) return;
-      if (values.some(task => task.id === current.value)) return;
+    data,
+    value => {
+      if (!value) return;
       const explicit = route.query.task !== undefined;
-      const wanted = explicit ? Number(route.query.task) : selectedTask.value;
+      const wanted = explicit
+        ? Number(route.query.task)
+        : current.value || selectedTask.value;
       select(
-        values.find(task => task.id === wanted)?.id ||
-          (explicit ? undefined : values[0]?.id),
+        tasks.value.find(task => task.id === wanted)?.id ||
+          (explicit ? undefined : value.items[0]?.id),
         true
       );
     },
     { immediate: true }
-  );
-  watch(
-    () => route.query.task,
-    value => {
-      const wanted = Number(value);
-      if (value !== undefined && overview.value)
-        select(tasks.value.find(task => task.id === wanted)?.id, true);
-    }
   );
   async function refreshTasks() {
     if (options.canLeave?.() === false) return;

@@ -319,8 +319,18 @@ async def test_task_creation_freezes_endpoint_and_expands_both_album_edges(datab
 async def test_account_limiter_coordinates_normal_spacing_and_floodwait(monkeypatch) -> None:
     delays: list[float] = []
 
+    clock = [datetime.now(UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr("relay.rate_limit.datetime", Clock)
+
     async def record_sleep(seconds: float) -> None:
         delays.append(seconds)
+        clock[0] += timedelta(seconds=seconds)
 
     monkeypatch.setattr("relay.rate_limit.asyncio.sleep", record_sleep)
     limiter = AccountRateLimiter(2)

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { computed } from "vue";
+import { useTaskList } from "./useOverview";
 import { useRoute, useRouter } from "vue-router";
 const route = useRoute();
 const router = useRouter();
@@ -11,6 +13,28 @@ const props = defineProps<{
   hideRefresh?: boolean;
   failed?: boolean;
 }>();
+const {
+  data: choices,
+  loading: choicesLoading,
+  query,
+  page,
+  refresh: refreshChoices
+} = useTaskList({
+  selectedId: () => props.modelValue,
+  poll: false
+});
+const options = computed(() => {
+  const values = choices.value?.items || [];
+  const selected =
+    choices.value?.selected ||
+    props.tasks.find(task => task.id === props.modelValue);
+  return selected && !values.some(task => task.id === selected.id)
+    ? [selected, ...values]
+    : values;
+});
+function searchTasks(value: string) {
+  query.value = value;
+}
 defineEmits(["update:modelValue", "refresh", "discard", "retry"]);
 const sections = [
   { path: "/tasks/settings", label: "搬运策略" },
@@ -40,19 +64,42 @@ function navigate(path: string) {
       <el-select
         aria-label="当前搬运任务"
         :model-value="modelValue"
-        :loading="loading"
+        :loading="choicesLoading"
         :disabled="busy"
         placeholder="选择来源 → 接收绑定"
         filterable
+        remote
+        :remote-method="searchTasks"
+        :reserve-keyword="false"
         class="task-select"
+        @visible-change="visible => visible && refreshChoices(true)"
         @update:model-value="$emit('update:modelValue', $event)"
       >
         <el-option
-          v-for="task in tasks"
+          v-for="task in options"
           :key="task.id"
           :value="task.id"
           :label="`#${task.id} ${task.source} → ${task.target}`"
         />
+        <template #footer>
+          <div class="flex items-center justify-between gap-2">
+            <el-button
+              size="small"
+              :disabled="page <= 1 || choicesLoading"
+              @click.stop="page--"
+              >上一页</el-button
+            >
+            <span class="text-xs"
+              >第 {{ page }} 页 · 共 {{ choices?.total || 0 }} 项</span
+            >
+            <el-button
+              size="small"
+              :disabled="!choices?.has_more || choicesLoading"
+              @click.stop="page++"
+              >下一页</el-button
+            >
+          </div>
+        </template>
       </el-select>
       <el-tag v-if="dirty" type="warning">有未保存修改</el-tag>
       <el-button
@@ -132,7 +179,7 @@ function navigate(path: string) {
       v-if="route.query.task && !modelValue && tasks.length && !loading"
       type="warning"
       :closable="false"
-      title="链接中的任务不在当前列表，请返回任务列表重新选择。"
+      title="链接中的任务不存在或已删除，请返回任务列表重新选择。"
     >
       <el-button link type="primary" @click="router.push('/tasks/index')"
         >查看任务列表</el-button

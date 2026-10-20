@@ -16,6 +16,15 @@ export interface Task {
   batches: { total: number; success: number; pending: number; failed: number };
   audit: { status_label: string; issues: number } | null;
 }
+export interface TaskPage {
+  generated_at: string;
+  items: Task[];
+  total: number;
+  offset: number;
+  limit: number;
+  has_more: boolean;
+  selected: Task | null;
+}
 export interface AuditIssue {
   code: string;
   code_label: string;
@@ -99,8 +108,11 @@ export function errorMessage(value: string): string {
   return errors[value] || value || "请求失败，请稍后重试";
 }
 export class RelayRequestError extends Error {
-  constructor(readonly code: string) {
-    super(errorMessage(code));
+  constructor(
+    readonly code: string,
+    message?: string
+  ) {
+    super(errorMessage(message || code));
     this.name = "RelayRequestError";
   }
 }
@@ -144,7 +156,10 @@ export async function request<T = any>(
   }
   const data = await response.json();
   if (!response.ok || data.ok === false)
-    throw new RelayRequestError(data.error || "request_failed");
+    throw new RelayRequestError(
+      data.code || data.error || "request_failed",
+      data.error
+    );
   return data;
 }
 export async function login(token: string) {

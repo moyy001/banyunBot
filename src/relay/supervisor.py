@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -29,6 +30,7 @@ from relay.models import (
     HistoryFinalization,
     RelayBatch,
     RelayTask,
+    RunLog,
     TextRule,
 )
 from relay.notifier import BotNotifier
@@ -39,6 +41,8 @@ from relay.reconciliation import RelayReconciler
 from relay.repositories import TaskRepository
 from relay.rules import ReplacementRule
 from relay.scheduler import PersistentTaskScheduler, SchedulerResult
+from relay.snapshot_storage import SnapshotDownloadStopped
+from relay.telegram_gateway import MediaTooLargeError
 
 log = structlog.get_logger()
 
@@ -67,6 +71,10 @@ class TaskRuntime:
     bootstrap: asyncio.Task[None] | None = None
     wake_event: asyncio.Event = field(default_factory=asyncio.Event)
     last_notified_block: tuple[int, str | None] | None = None
+    worker_state: str = "starting"
+    worker_error: str | None = None
+    worker_restarts: int = 0
+    last_active_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 class RelaySupervisor:
@@ -85,6 +93,9 @@ class RelaySupervisor:
         gap_scan_interval_seconds: float = 30.0,
         max_media_bytes: int = 2 * 1024 * 1024 * 1024,
         max_task_snapshot_bytes: int = 20 * 1024 * 1024 * 1024,
+        max_total_snapshot_bytes: int = 100 * 1024**3,
+        min_free_disk_bytes: int = 1024**3,
+        max_concurrent_downloads: int = 2,
     ) -> None:
         self.database = database
         self.gateway = gateway
@@ -97,12 +108,19 @@ class RelaySupervisor:
         self._finalizers: dict[tuple[int, int], asyncio.Task[None]] = {}
         self._finalization_retry_seconds = 30.0
         self._closing = False
+        self._worker_retry_delays = (1.0, 2.0, 4.0)
+        self._control_intents: dict[int, tuple[int, bool]] = {}
+        self._state_locks: dict[int, asyncio.Lock] = {}
+        self._activation_locks: dict[int, asyncio.Lock] = {}
         self.by_source: dict[int, list[TaskRuntime]] = {}
         self._parallel = asyncio.Semaphore(max_task_concurrency)
         self.snapshot_root = snapshot_root
         self.gap_scan_interval_seconds = max(1.0, gap_scan_interval_seconds)
         self.max_media_bytes = max_media_bytes
         self.max_task_snapshot_bytes = max_task_snapshot_bytes
+        self.max_total_snapshot_bytes = max_total_snapshot_bytes
+        self.min_free_disk_bytes = min_free_disk_bytes
+        self.max_concurrent_downloads = max_concurrent_downloads
         self.scheduler = PersistentTaskScheduler(database, processor, notifier, reconciler)
 
     async def start(self) -> None:
@@ -119,21 +137,68 @@ class RelaySupervisor:
 
         await self._reconcile_notifications()
 
+        startup_intents = self._control_intents.copy()
         for runtime in await self._load_runtimes():
-            self._activate_runtime(runtime)
+            task_id = runtime.task.id
+            async with self._activation_locks.setdefault(task_id, asyncio.Lock()):
+                intent = self._control_intents.get(task_id, (0, False))
+                if (
+                    intent != startup_intents.get(task_id, (0, False))
+                    or intent[1]
+                    or task_id in self.runtimes
+                ):
+                    # HTTP and Bot control are already available during startup. Never
+                    # install a stale read over a later pause or an explicit resume.
+                    continue
+                self._activate_runtime(runtime)
         await self._restore_history_finalizations()
 
+    def control_generation(self, task_id: int) -> int:
+        return self._control_intents.get(task_id, (0, False))[0]
+
+    def _record_control_intent(self, task_id: int, paused: bool) -> int:
+        generation = self.control_generation(task_id) + 1
+        self._control_intents[task_id] = (generation, paused)
+        return generation
+
     async def activate_task(self, task_id: int) -> None:
+        intent = self._control_intents.get(task_id, (0, False))
+        if intent[1]:
+            return
         if not getattr(self.gateway, "has_reader", True):
             # Content edits remain available while the process waits for account login.
             return
-        await self.pause_task(task_id, persist=False)
-        runtimes = await self._load_runtimes(task_id)
-        if not runtimes:
-            raise LookupError(f"task {task_id} not found or paused")
-        self._activate_runtime(runtimes[0])
+        # Serialize replacements, not explicit control. A pause remains able to
+        # fence an activation even while its worker join or DB read is blocked.
+        async with self._activation_locks.setdefault(task_id, asyncio.Lock()):
+            if self._control_intents.get(task_id, (0, False)) != intent:
+                return
+            await self.pause_task(task_id, persist=False)
+            runtimes = await self._load_runtimes(task_id)
+            # No await between this check and installation: a later explicit pause or
+            # resume must retire an activation whose DB read completed out of order.
+            if self._control_intents.get(task_id, (0, False)) != intent:
+                return
+            if not runtimes:
+                raise LookupError(f"task {task_id} not found or paused")
+            self._activate_runtime(runtimes[0])
 
-    async def pause_task(self, task_id: int, *, persist: bool = True) -> None:
+    async def pause_task(
+        self,
+        task_id: int,
+        *,
+        persist: bool = True,
+        invalidate_configuration: bool = True,
+        expected_generation: int | None = None,
+    ) -> None:
+        if (
+            expected_generation is not None
+            and self.control_generation(task_id) != expected_generation
+        ):
+            return
+        if persist and invalidate_configuration:
+            self._record_control_intent(task_id, True)
+        intent = self._control_intents.get(task_id, (0, False))
         requested_at = datetime.now(UTC)
         runtime = self.runtimes.pop(task_id, None)
         if runtime is not None:
@@ -159,45 +224,74 @@ class RelaySupervisor:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
         if persist:
-            async with self.database.session() as session:
-                task = await session.get(RelayTask, task_id)
-                if task is not None and not task.paused:
-                    session.add(
-                        AuditLog(
-                            admin_user_id=0,
-                            action="relay.task_paused",
-                            object_type="relay_task",
-                            object_id=str(task_id),
-                            created_at=requested_at,
+            # Only the short DB mutation is serialized. Never hold this mutex while
+            # joining a worker, waiting for Telegram, or reading a mode boundary.
+            async with self._state_locks.setdefault(task_id, asyncio.Lock()):
+                if self._control_intents.get(task_id, (0, False)) != intent:
+                    return
+                async with self.database.session() as session:
+                    task = await session.get(RelayTask, task_id)
+                    if task is not None and not task.paused:
+                        session.add(
+                            AuditLog(
+                                admin_user_id=0,
+                                action="relay.task_paused",
+                                object_type="relay_task",
+                                object_id=str(task_id),
+                                created_at=requested_at,
+                            )
                         )
+                    # Even a second explicit pause fences older configuration saves.
+                    values: dict[str, object] = {"paused": True, "status": TaskStatus.PAUSED}
+                    if invalidate_configuration:
+                        values["version"] = RelayTask.version + 1
+                    await session.execute(
+                        update(RelayTask).where(RelayTask.id == task_id).values(**values)
                     )
-                await session.execute(
-                    update(RelayTask)
-                    .where(RelayTask.id == task_id)
-                    .values(paused=True, status=TaskStatus.PAUSED)
-                )
             await self._notify_task_state(task_id)
 
     async def resume_task(self, task_id: int) -> None:
         if not getattr(self.gateway, "has_reader", True):
             raise ValueError("请先登录搬运账号，再开始或恢复任务")
-        async with self.database.session() as session:
-            task = await session.get(RelayTask, task_id)
-            if task is not None and task.paused:
-                session.add(
-                    AuditLog(
-                        admin_user_id=0,
-                        action="relay.task_resumed",
-                        object_type="relay_task",
-                        object_id=str(task_id),
+        generation = self._record_control_intent(task_id, False)
+        async with self._state_locks.setdefault(task_id, asyncio.Lock()):
+            if self.control_generation(task_id) != generation:
+                return
+            async with self.database.session() as session:
+                task = await session.get(RelayTask, task_id)
+                runtime = self.runtimes.get(task_id)
+                keep_running = bool(
+                    task is not None
+                    and not task.paused
+                    and task.status
+                    in {TaskStatus.RUNNING, TaskStatus.BACKFILLING, TaskStatus.CATCHING_UP}
+                    and runtime is not None
+                    and not runtime.stop_requested
+                    and runtime.worker is not None
+                    and not runtime.worker.done()
+                )
+                if task is not None and task.paused:
+                    session.add(
+                        AuditLog(
+                            admin_user_id=0,
+                            action="relay.task_resumed",
+                            object_type="relay_task",
+                            object_id=str(task_id),
+                        )
+                    )
+                await session.execute(
+                    update(RelayTask)
+                    .where(RelayTask.id == task_id)
+                    .values(
+                        paused=False,
+                        status=task.status if keep_running and task else TaskStatus.BACKFILLING,
+                        version=RelayTask.version + 1,
                     )
                 )
-            await session.execute(
-                update(RelayTask)
-                .where(RelayTask.id == task_id)
-                .values(paused=False, status=TaskStatus.BACKFILLING)
-            )
-        await self.activate_task(task_id)
+        if self.control_generation(task_id) != generation:
+            return
+        if not keep_running:
+            await self.activate_task(task_id)
         await self._notify_task_state(task_id)
 
     async def _notify_task_state(self, task_id: int) -> None:
@@ -670,7 +764,64 @@ class RelaySupervisor:
         return False
 
     async def _worker(self, runtime: TaskRuntime) -> None:
+        for attempt in range(4):
+            try:
+                runtime.worker_state = "running"
+                await self._worker_loop(runtime)
+                runtime.worker_state = "stopped"
+                return
+            except asyncio.CancelledError:
+                runtime.worker_state = "cancelled"
+                raise
+            except Exception as exc:
+                runtime.worker_error = type(exc).__name__
+                runtime.worker_state = "recovering"
+                await log.aerror(
+                    "worker_failed",
+                    task_id=runtime.task.id,
+                    error=type(exc).__name__,
+                    retry=attempt,
+                )
+                if runtime.stop_requested:
+                    runtime.worker_state = "stopped"
+                    return
+                if attempt < 3:
+                    runtime.worker_restarts += 1
+                    try:
+                        await asyncio.wait_for(
+                            runtime.stop_event.wait(), timeout=self._worker_retry_delays[attempt]
+                        )
+                    except TimeoutError:
+                        # The durable scheduler blocks uncertain sends; never resend directly.
+                        continue
+                    runtime.worker_state = "stopped"
+                    return
+                runtime.worker_state = "failed"
+                runtime.stop_requested = True
+                runtime.stop_event.set()
+                if (
+                    runtime.bootstrap is not None
+                    and runtime.bootstrap is not asyncio.current_task()
+                ):
+                    runtime.bootstrap.cancel()
+                try:
+                    async with self.database.session() as session:
+                        await session.execute(
+                            update(RelayTask)
+                            .where(RelayTask.id == runtime.task.id)
+                            .values(paused=True, status=TaskStatus.ERROR)
+                        )
+                except Exception as persistence_error:
+                    await log.aerror(
+                        "worker_failure_persist_failed",
+                        task_id=runtime.task.id,
+                        error=type(persistence_error).__name__,
+                    )
+                return
+
+    async def _worker_loop(self, runtime: TaskRuntime) -> None:
         while not runtime.stop_requested:
+            runtime.last_active_at = datetime.now(UTC)
             if runtime.mode is RuntimeMode.BUFFERING:
                 await runtime.wake_event.wait()
                 runtime.wake_event.clear()
@@ -785,13 +936,27 @@ class RelaySupervisor:
                 # album that started before the boundary. Keep albums atomic instead of
                 # forwarding a partial or previously excluded source post.
                 return
-        frozen = await materialize_batch(
-            self.gateway,
-            batch,
-            self.snapshot_root,
-            max_media_bytes=self.max_media_bytes,
-            max_task_snapshot_bytes=self.max_task_snapshot_bytes,
-        )
+        try:
+            frozen = await materialize_batch(
+                self.gateway,
+                batch,
+                self.snapshot_root,
+                max_media_bytes=self.max_media_bytes,
+                max_task_snapshot_bytes=self.max_task_snapshot_bytes,
+                max_total_snapshot_bytes=self.max_total_snapshot_bytes,
+                min_free_disk_bytes=self.min_free_disk_bytes,
+                max_concurrent_downloads=self.max_concurrent_downloads,
+                stop_event=runtime.stop_event,
+            )
+        except SnapshotDownloadStopped:
+            if runtime.stop_requested:
+                return
+            raise
+        except (ValueError, OSError, MediaTooLargeError, sqlite3.Error) as exc:
+            # Discovery must not silently lose a live post or advance the cursor
+            # when no complete durable media snapshot could be created.
+            await self._block_snapshot_preparation(runtime, exc)
+            return
         async with self.database.session() as session:
             if runtime.stop_requested:
                 return
@@ -815,6 +980,63 @@ class RelaySupervisor:
                     persisted = await session.get(RelayBatch, row_id)
                     if persisted is not None:
                         persisted.notified_discovered_at = datetime.now(UTC)
+
+    async def _block_snapshot_preparation(self, runtime: TaskRuntime, error: Exception) -> None:
+        if runtime.stop_requested:
+            return
+        runtime.stop_requested = True
+        runtime.stop_event.set()
+        runtime.wake_event.set()
+        runtime.mode = RuntimeMode.STOPPED
+        runtime.worker_state = "resource_blocked"
+        detail = str(error)
+        if isinstance(error, sqlite3.Error):
+            reason = "容量台账读写失败，请检查存储权限及磁盘状态"
+        elif "MAX_TOTAL_SNAPSHOT_BYTES" in detail:
+            reason = "搬运快照总容量达到上限，请清理已完成快照或调整总预算"
+        elif "MAX_TASK_SNAPSHOT_BYTES" in detail:
+            reason = "本任务快照容量达到上限，请清理已完成快照或调整任务预算"
+        elif isinstance(error, OSError):
+            reason = "磁盘余量不足或快照无法写入，请检查剩余空间及权限"
+        else:
+            reason = "媒体大小或快照准备不符合限制，请检查媒体大小及可用容量"
+        runtime.worker_error = f"{reason}；确认后手动恢复任务"
+        if runtime.bootstrap is not None and runtime.bootstrap is not asyncio.current_task():
+            runtime.bootstrap.cancel()
+        self._remove_source_runtime(runtime)
+        async with self.database.session() as session:
+            await session.execute(
+                update(RelayTask)
+                .where(RelayTask.id == runtime.task.id)
+                .values(paused=True, status=TaskStatus.ERROR)
+            )
+            session.add(
+                RunLog(
+                    task_id=runtime.task.id,
+                    level="ERROR",
+                    event="快照准备失败，任务已暂停",
+                    detail={
+                        "code": "SNAPSHOT_PREPARATION_BLOCKED",
+                        "reason": runtime.worker_error,
+                        "error_type": type(error).__name__,
+                        "cursor_unchanged": True,
+                    },
+                )
+            )
+            session.add(
+                AuditLog(
+                    admin_user_id=0,
+                    action="resource.snapshot_blocked",
+                    object_type="task",
+                    object_id=str(runtime.task.id),
+                    after={"paused": True, "error_type": type(error).__name__},
+                )
+            )
+        await log.aerror(
+            "snapshot_preparation_blocked",
+            task_id=runtime.task.id,
+            error=type(error).__name__,
+        )
 
     async def _notify_history_complete(self, task_id: int, high_water: int) -> None:
         if self.notifier is None:

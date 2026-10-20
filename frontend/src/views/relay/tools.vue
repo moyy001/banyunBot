@@ -326,6 +326,45 @@ onUnmounted(() => clearInterval(timer));
             >
           </div>
           <h3 class="font-semibold mt-6 mb-3">维护心跳与存储</h3>
+          <template v-if="health?.resources">
+            <h4 class="font-medium mb-2">搬运快照资源预算</h4>
+            <el-descriptions :column="2" border class="mb-3">
+              <el-descriptions-item label="容量台账">{{
+                health.resources.usage.state === "ready"
+                  ? "已建立"
+                  : health.resources.usage.state === "unknown"
+                    ? "尚未建立（首次保存媒体时建立）"
+                    : "暂不可读取，请检查存储"
+              }}</el-descriptions-item>
+              <el-descriptions-item label="已保存 / 总上限"
+                >{{ size(health.resources.usage.used_bytes) }} /
+                {{
+                  size(health.resources.limits.max_total_bytes)
+                }}</el-descriptions-item
+              >
+              <el-descriptions-item label="正在预占">{{
+                size(health.resources.usage.reserved_bytes)
+              }}</el-descriptions-item>
+              <el-descriptions-item label="单任务上限">{{
+                size(health.resources.limits.max_task_bytes)
+              }}</el-descriptions-item>
+              <el-descriptions-item label="保留磁盘余量">{{
+                size(health.resources.limits.min_free_disk_bytes)
+              }}</el-descriptions-item>
+              <el-descriptions-item label="同时下载上限"
+                >{{
+                  health.resources.limits.download_concurrency
+                }}
+                个</el-descriptions-item
+              >
+            </el-descriptions>
+            <el-alert
+              title="容量台账包含各任务原始快照和编辑衍生图；公共图片 API 缓存不计入此总量，但共享磁盘余量保护。手工增删文件后需重启服务，在下次媒体访问时重建台账。"
+              type="info"
+              :closable="false"
+              class="mb-3"
+            />
+          </template>
           <el-alert
             :title="`维护心跳：${labels[health?.heartbeat.status] || '尚未检查'}`"
             :type="health?.heartbeat.status === 'fresh' ? 'success' : 'info'"

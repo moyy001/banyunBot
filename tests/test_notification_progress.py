@@ -124,18 +124,27 @@ def batch(task_id, message_id, *, phase=BatchPhase.BACKFILL, status=BatchStatus.
 
 
 @pytest.mark.asyncio
-async def test_burst_updates_are_coalesced_and_latest_state_is_not_lost(database):
+async def test_burst_updates_are_coalesced_and_latest_state_is_not_lost(database, monkeypatch):
+    # The burst is a logical interval, not a promise that SQLite writes finish
+    # within 40 ms on a busy machine. Advance its clock only after all updates.
+    clock = [datetime.now(UTC)]
+    monkeypatch.setattr(
+        "relay.notification_progress.datetime", SimpleNamespace(now=lambda tz: clock[0])
+    )
     bot = RecordingBot()
     publisher = ProgressPublisher(bot, database, interval_seconds=0.04)
     key = (database.task_id, 7, 0)
-    assert await publisher.publish(database.task_id, 7, None, "1 批") == 1
-    for text in ("2 批", "3 批", "4 批"):
-        assert await publisher.publish(database.task_id, 7, None, text) == 0
-    assert len(bot.messages) == 1 and not bot.edits
-    record = await wait_rendered(database, key, "4 批")
-    assert record.message_id == 101
-    assert bot.edits == [(7, 101, "4 批")]
-    await publisher.close()
+    try:
+        assert await publisher.publish(database.task_id, 7, None, "1 批") == 1
+        for text in ("2 批", "3 批", "4 批"):
+            assert await publisher.publish(database.task_id, 7, None, text) == 0
+        assert len(bot.messages) == 1 and not bot.edits
+        clock[0] += timedelta(seconds=0.04)
+        record = await wait_rendered(database, key, "4 批")
+        assert record.message_id == 101
+        assert bot.edits == [(7, 101, "4 批")]
+    finally:
+        await publisher.close()
 
 
 @pytest.mark.asyncio

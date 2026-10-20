@@ -2,33 +2,29 @@
 import { computed, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { request, notifyError, dateText } from "@/api/relay";
-import { useOverview } from "./useOverview";
+import { useTaskList } from "./useOverview";
 import { useRouter } from "vue-router";
 import TaskCreate from "./TaskCreate.vue";
-import { taskStatus, taskStatusLabel, taskStatusType } from "./taskView";
+import { taskStatusLabel, taskStatusType } from "./taskView";
 import { useDraftGuard } from "./useDraftGuard";
 const router = useRouter();
 defineOptions({ name: "RelayTasks" });
-const { data, loading, refresh } = useOverview();
-const search = ref("");
-const status = ref("");
+const {
+  data,
+  loading,
+  failed,
+  refresh,
+  query: search,
+  status,
+  page,
+  size
+} = useTaskList();
 const busy = ref<number>();
 useDraftGuard(
   () => undefined,
   () => busy.value !== undefined
 );
-const tasks = computed(() =>
-  (data.value?.tasks || []).filter(task => {
-    const term = search.value.trim().toLowerCase();
-    return (
-      (!term ||
-        `${task.id} ${task.source} ${task.target}`
-          .toLowerCase()
-          .includes(term)) &&
-      (!status.value || taskStatus(task) === status.value)
-    );
-  })
-);
+const tasks = computed(() => data.value?.items || []);
 async function action(id: number, name: string) {
   if (busy.value !== undefined) return;
   busy.value = id;
@@ -84,7 +80,7 @@ async function action(id: number, name: string) {
         <div>
           <span class="font-semibold">搬运任务</span
           ><el-tag class="ml-3" type="info"
-            >{{ data?.summary.tasks || 0 }} 个任务</el-tag
+            >{{ data?.total || 0 }} 个任务</el-tag
           >
         </div>
         <TaskCreate @created="refresh()" /></div
@@ -117,7 +113,14 @@ async function action(id: number, name: string) {
         ></el-form-item
       >
     </el-form>
-    <el-table v-loading="loading && !data" :data="tasks" row-key="id" stripe>
+    <el-alert
+      v-if="failed"
+      class="mb-3"
+      type="error"
+      :closable="false"
+      title="任务列表加载失败，当前显示的是上次结果，请重试。"
+    />
+    <el-table v-loading="loading" :data="tasks" row-key="id" stripe>
       <el-table-column prop="id" label="ID" width="60" />
       <el-table-column label="搬运路径" min-width="200"
         ><template #default="{ row }"
@@ -244,8 +247,17 @@ async function action(id: number, name: string) {
         ></template
       >
     </el-table>
+    <el-pagination
+      v-model:current-page="page"
+      v-model:page-size="size"
+      class="mt-4"
+      :total="data?.total || 0"
+      :page-sizes="[20, 50, 100]"
+      layout="total, sizes, prev, pager, next"
+      :disabled="busy !== undefined"
+    />
     <div class="text-sm text-gray-400 mt-4">
-      显示 {{ tasks.length }} 项（最多显示最近 200 个任务） · 最近更新
+      本页 {{ tasks.length }} 项 · 最近更新
       {{ dateText(data?.generated_at) }}
     </div>
   </el-card>

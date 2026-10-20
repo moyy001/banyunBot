@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     max_task_snapshot_bytes: int = Field(
         default=20 * 1024 * 1024 * 1024, ge=1, le=1024 * 1024 * 1024 * 1024
     )
+    max_total_snapshot_bytes: int = Field(default=100 * 1024**3, ge=1, le=10 * 1024**4)
+    snapshot_min_free_bytes: int = Field(default=1024**3, ge=0, le=1024**4)
+    snapshot_download_concurrency: int = Field(default=2, ge=1, le=16)
     snapshot_retention_days: int = Field(default=7, ge=1, le=3650)
     reconciliation_max_messages: int = Field(default=50_000, ge=100, le=1_000_000)
     default_notification_mode: str = "private"

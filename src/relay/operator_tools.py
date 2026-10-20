@@ -20,6 +20,8 @@ from relay.rules import (
     custom_emoji_signature,
     validate_rule,
 )
+from relay.runtime_health import read_health
+from relay.snapshot_storage import inspect_usage
 
 PENDING = (BatchStatus.QUEUED, BatchStatus.SENDING)
 BLOCKING = (BatchStatus.FAILED, BatchStatus.AMBIGUOUS, BatchStatus.UNSUPPORTED)
@@ -61,9 +63,14 @@ def task_health(
     stale_seconds: int = 300,
 ) -> dict[str, object]:
     state, label, wait = "idle", "无待发消息", 0
-    if task.paused or task.status == TaskStatus.PAUSED:
+    if task.status == TaskStatus.ERROR:
+        state, label = (
+            "blocked",
+            "任务异常已暂停，请查看运行日志" if task.paused else "任务异常，请查看运行日志",
+        )
+    elif task.paused or task.status == TaskStatus.PAUSED:
         state, label = "paused", "已暂停"
-    elif task.status == TaskStatus.ERROR or task.blocked_batch_id is not None:
+    elif task.blocked_batch_id is not None:
         state, label = "blocked", "任务异常，请查看失败批次"
     elif head and head["status"] in BLOCKING:
         state, label = "blocked", "失败批次阻塞"
@@ -207,8 +214,23 @@ async def health_payload(
     for task_id, status, count in rows:
         task_counts.setdefault(task_id, {})[str(status)] = int(count)
     storage: list[dict[str, object]] = []
+    resources: dict[str, object] | None = None
     heartbeat: dict[str, object] = {"status": "unknown"}
     if settings:
+        usage = await asyncio.to_thread(inspect_usage, settings.media_snapshot_dir)
+        resources = {
+            "scope": "managed_task_snapshots_and_derived_images",
+            "usage": usage,
+            "limits": {
+                "max_total_bytes": settings.max_total_snapshot_bytes,
+                "max_task_bytes": settings.max_task_snapshot_bytes,
+                "max_media_bytes": settings.max_media_bytes,
+                "min_free_disk_bytes": settings.snapshot_min_free_bytes,
+                "download_concurrency": settings.snapshot_download_concurrency,
+            },
+            "shared_image_cache_in_total": False,
+            "shared_image_cache_disk_reserve_protected": True,
+        }
         storage = list(
             await asyncio.gather(
                 *(
@@ -230,8 +252,23 @@ async def health_payload(
             }
         except OSError:
             heartbeat = {"status": "missing"}
+        process = read_health(
+            settings.health_file, max(90, settings.maintenance_interval_seconds * 3), now=now
+        )
+        if process.get("state") != "legacy":
+            heartbeat.update(
+                {
+                    "status": "fresh" if process["live"] else "unhealthy",
+                    "live": process["live"],
+                    "ready": process["ready"],
+                    "process_state": process.get("state"),
+                    "components": process.get("components", {}),
+                    "version": process.get("version"),
+                }
+            )
         if gateway is not None and getattr(gateway, "has_reader", None) is False:
-            heartbeat["status"] = "waiting_account"
+            if process.get("live") or process.get("state") == "heartbeat_missing_or_invalid":
+                heartbeat["status"] = "waiting_account"
     return {
         "ok": True,
         "generated_at": now.isoformat(),
@@ -247,6 +284,7 @@ async def health_payload(
         },
         "heartbeat": heartbeat,
         "storage": storage,
+        "resources": resources,
         "tasks": [
             {
                 "id": task.id,
@@ -266,10 +304,21 @@ async def health_payload(
                 **task_health(
                     task,
                     heads.get(task.id),
-                    loaded=task.id in supervisor.runtimes,
+                    loaded=(
+                        task.id in supervisor.runtimes
+                        and (
+                            getattr(supervisor.runtimes[task.id], "worker", None) is None
+                            or not supervisor.runtimes[task.id].worker.done()
+                        )
+                    ),
                     now=now,
                     stale_seconds=settings.stale_processing_minutes * 60 if settings else 300,
                 ),
+                "worker_state": getattr(
+                    supervisor.runtimes.get(task.id), "worker_state", "not_loaded"
+                ),
+                "worker_error": getattr(supervisor.runtimes.get(task.id), "worker_error", None),
+                "worker_restarts": getattr(supervisor.runtimes.get(task.id), "worker_restarts", 0),
             }
             for task in tasks
         ],
