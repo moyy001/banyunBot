@@ -1,6 +1,6 @@
 # Telegram 搬运项目详细部署与使用教程
 
-更新日期：2026-10-20。适用于本仓库 v0.8.2：Python 搬运服务、Vue PureAdmin 后台、Telegram 管理 Bot、PostgreSQL 数据库。
+更新日期：2026-11-05。适用于本仓库 v0.8.3：Python 搬运服务、Vue PureAdmin 后台、Telegram 管理 Bot、PostgreSQL 数据库。
 
 v0.8.1 新增百炼 OCR API 与原图文字编辑，作为默认关闭的试验性可选功能提供，操作见 [图片 API 配置和使用教程](IMAGE_API_ZH.md)。本教程中“图片检测只提醒、原图不擦水印”的说明对应检测提醒规则；新编辑规则可以替换文字、清除文字水印，需配置自己的 API Key。真实供应商识别、改图效果、耗时和费用尚未验收，启用前必须先预览。旧 v0.8.0 ZIP 不包含这项功能。
 
@@ -107,20 +107,20 @@ sudo -i
 
 ### 2.2 私有仓库：下载 ZIP 并上传
 
-推荐从 [Releases](https://github.com/moyy001/banyunBot/releases/latest) 下载正式版本 `telegram-channel-relay-v0.8.2.zip`；旁边的 `SHA256SUMS` 可用于核对文件完整性。下面保留 `main` 分支 ZIP 的示例，适合测试最新源码。两者均包含 Docker 安装所需的前端源码。
+推荐从 [Releases](https://github.com/moyy001/banyunBot/releases/latest) 下载正式版本 `telegram-channel-relay-v0.8.3.zip`；旁边的 `SHA256SUMS` 可用于核对文件完整性。下面保留 `main` 分支 ZIP 的示例，适合测试最新源码。两者均包含 Docker 安装所需的前端源码。
 
 使用正式包时，上传和进入目录示例如下，后续安装步骤相同：
 
 ```powershell
-scp "C:\Users\你的用户名\Downloads\telegram-channel-relay-v0.8.2.zip" root@VPS_IP:/root/
+scp "C:\Users\你的用户名\Downloads\telegram-channel-relay-v0.8.3.zip" root@VPS_IP:/root/
 ```
 
 ```bash
 apt-get update
 apt-get install -y unzip
-mkdir -p /root/Tg-bot-source-v0.8.2
-unzip -n /root/telegram-channel-relay-v0.8.2.zip -d /root/Tg-bot-source-v0.8.2
-cd /root/Tg-bot-source-v0.8.2/telegram-channel-relay-v0.8.2
+mkdir -p /root/Tg-bot-source-v0.8.3
+unzip -n /root/telegram-channel-relay-v0.8.3.zip -d /root/Tg-bot-source-v0.8.3
+cd /root/Tg-bot-source-v0.8.3/telegram-channel-relay-v0.8.3
 ls -a
 ```
 
