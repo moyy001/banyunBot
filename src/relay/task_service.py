@@ -13,6 +13,7 @@ from relay.domain import RelayMode, TaskPhase, TaskStatus
 from relay.models import NotificationSetting, RelayTask
 from relay.pacing import IMMEDIATE_PACING, ORIGINAL_PACING, HistoryPacing
 from relay.repositories import TaskRepository
+from relay.task_permissions import inspect_task_route
 
 
 class TaskValidationError(ValueError):
@@ -60,7 +61,11 @@ class TaskApplicationService:
         history_end: ResolvedMessageLink | None = None,
         live_pacing: HistoryPacing = IMMEDIATE_PACING,
     ) -> TaskDraft:
-        access = await self.gateway.inspect_chat_access(target_chat_id)
+        source_access, access = await inspect_task_route(
+            self.gateway, source.chat_id, target_chat_id
+        )
+        if not source_access.readable:
+            raise TaskValidationError("用户账号没有来源频道读取权限")
         if not access.can_send_messages or not access.can_send_media:
             raise TaskValidationError("用户账号缺少目标频道发消息或发媒体权限")
         if await self.tasks.would_create_cycle(source.chat_id, target_chat_id):

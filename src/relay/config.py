@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     timezone: str = "Asia/Shanghai"
     temp_dir: Path = Path("/tmp/telegram-relay")
     max_task_concurrency: int = Field(default=8, ge=1, le=100)
+    history_prefetch_batches: int = Field(default=32, ge=1, le=1000)
     album_settle_ms: int = Field(default=900, ge=100, le=10_000)
     album_recheck_ms: int = Field(default=800, ge=100, le=10_000)
     max_retry_attempts: int = Field(default=5, ge=1, le=20)

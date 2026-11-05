@@ -14,6 +14,7 @@ from typing import Any
 import structlog
 from aiohttp import web
 from sqlalchemy import case, func, or_, select
+from sqlalchemy.sql.elements import ColumnElement
 
 from relay.account_pool import WebAccountLoginService
 from relay.audit_labels import (
@@ -559,12 +560,14 @@ def create_admin_app(
             selected_id = int(request.query.get("selected_id", "0"))
             query = request.query.get("q", "").strip()
             status = request.query.get("status", "")
+            blocked = request.query.get("blocked", "false")
             if (
                 not 0 <= offset <= 10_000_000
                 or not 1 <= limit <= 100
                 or not 0 <= selected_id <= 9_223_372_036_854_775_807
                 or len(query) > 128
                 or (status and status not in {item.value for item in TaskStatus})
+                or blocked not in {"true", "false"}
             ):
                 raise ValueError("invalid pagination")
         except ValueError:
@@ -584,6 +587,7 @@ def create_admin_app(
                 query=query,
                 status=status,
                 selected_id=selected_id,
+                blocked_only=blocked == "true",
             )
         )
 
@@ -644,11 +648,10 @@ def create_admin_app(
                     task = await session.get(RelayTask, task_id)
                 count = legacy + queued
                 if count:
-                    if task is not None and task.paused:
-                        await supervisor.resume_task(task_id)
-                    else:
+                    if task is not None and not task.paused:
                         await supervisor.wake_task(task_id)
                 result["retry_count"] = count
+                result["requires_resume"] = bool(task is not None and task.paused)
 
             async with database.session() as session:
                 refreshed = await session.get(RelayTask, task_id)
@@ -837,9 +840,21 @@ async def _task_page_payload(
     query: str = "",
     status: str = "",
     selected_id: int = 0,
+    blocked_only: bool = False,
 ) -> dict[str, object]:
     # The DB filters and slices first; aggregates are bounded to this page (+ one pin).
-    criteria = []
+    criteria: list[ColumnElement[bool]] = []
+    if blocked_only:
+        criteria.append(
+            select(RelayBatch.id)
+            .where(
+                RelayBatch.task_id == RelayTask.id,
+                RelayBatch.status.in_(
+                    [BatchStatus.FAILED, BatchStatus.AMBIGUOUS, BatchStatus.UNSUPPORTED]
+                ),
+            )
+            .exists()
+        )
     if query:
         matches = [
             RelayTask.source_title.icontains(query, autoescape=True),
@@ -942,15 +957,16 @@ async def _overview_payload(
         BatchStatus.UNSUPPORTED,
     ]
     async with database.session() as session:
-        channel_counts = dict(
-            (
+        channel_counts: dict[str, int] = {
+            kind: count
+            for kind, count in (
                 await session.execute(
                     select(ChannelCatalogEntry.kind, func.count()).group_by(
                         ChannelCatalogEntry.kind
                     )
                 )
             ).all()
-        )
+        }
         tasks = list(
             await session.scalars(select(RelayTask).order_by(RelayTask.id.desc()).limit(200))
         )

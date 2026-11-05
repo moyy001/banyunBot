@@ -47,6 +47,10 @@ from relay.telegram_gateway import MediaTooLargeError
 log = structlog.get_logger()
 
 
+class SnapshotCapacityWait(ValueError):
+    """History discovery can wait without discarding its pending source batch."""
+
+
 class RuntimeMode(StrEnum):
     BUFFERING = "buffering"
     RUNNING = "running"
@@ -75,6 +79,8 @@ class TaskRuntime:
     worker_error: str | None = None
     worker_restarts: int = 0
     last_active_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    bootstrap_active: bool = False
+    prefetched_through: int | None = None
 
 
 class RelaySupervisor:
@@ -89,6 +95,7 @@ class RelaySupervisor:
         reconciler: RelayReconciler | None = None,
         *,
         max_task_concurrency: int,
+        history_prefetch_batches: int = 32,
         snapshot_root: Path = Path("data/relay-snapshots"),
         gap_scan_interval_seconds: float = 30.0,
         max_media_bytes: int = 2 * 1024 * 1024 * 1024,
@@ -114,6 +121,7 @@ class RelaySupervisor:
         self._activation_locks: dict[int, asyncio.Lock] = {}
         self.by_source: dict[int, list[TaskRuntime]] = {}
         self._parallel = asyncio.Semaphore(max_task_concurrency)
+        self.history_prefetch_batches = max(1, history_prefetch_batches)
         self.snapshot_root = snapshot_root
         self.gap_scan_interval_seconds = max(1.0, gap_scan_interval_seconds)
         self.max_media_bytes = max_media_bytes
@@ -350,6 +358,9 @@ class RelaySupervisor:
 
     async def on_live_message(self, message: SourceMessage) -> None:
         for runtime in self.by_source.get(message.chat_id, ()):  # tasks stay independent
+            if runtime.bootstrap_active:
+                # Bootstrap's bounded, ordered history scan catches up these updates.
+                continue
             if runtime.task.relay_mode is RelayMode.HISTORY_ONLY:
                 continue
             if runtime.task.relay_mode is RelayMode.LIVE_ONLY:
@@ -366,8 +377,8 @@ class RelaySupervisor:
 
     async def _bootstrap(self, runtime: TaskRuntime) -> None:
         task = runtime.task
-        async with self._parallel, self.locks.task(task.id):
-            try:
+        try:
+            async with self._parallel, self.locks.task(task.id):
                 async with self.database.session() as session:
                     safe_start = await TaskRepository(session).safe_resume_message_id(task)
                 current_highwater = await self.gateway.latest_message_id(task.source_chat_id)
@@ -400,46 +411,56 @@ class RelaySupervisor:
                 await self._set_task_state(
                     task.id, TaskStatus.BACKFILLING, frozen_end, TaskPhase.BACKFILL
                 )
-                if task.relay_mode is not RelayMode.LIVE_ONLY:
-                    await self._enqueue_range(
-                        runtime,
-                        start_message_id,
-                        frozen_end,
-                        BatchPhase.BACKFILL,
-                    )
-                if runtime.stop_requested:
-                    return
-                second_highwater = await self.gateway.latest_message_id(task.source_chat_id)
-                await self._set_task_state(
-                    task.id, TaskStatus.CATCHING_UP, second_highwater, TaskPhase.DRAINING
-                )
-                if task.relay_mode is not RelayMode.HISTORY_ONLY and second_highwater > frozen_end:
-                    await self._enqueue_range(
-                        runtime,
-                        max(start_message_id, frozen_end + 1)
-                        if task.relay_mode is RelayMode.LIVE_ONLY
-                        else frozen_end + 1,
-                        second_highwater,
-                        BatchPhase.LIVE,
-                    )
+                runtime.bootstrap_active = True
+                runtime.prefetched_through = start_message_id - 1
                 runtime.mode = RuntimeMode.RUNNING
                 runtime.wake_event.set()
-                await log.ainfo(
-                    "task_draining",
-                    task_id=task.id,
-                    frozen_end=frozen_end,
-                    discovered_highwater=second_highwater,
+            if task.relay_mode is not RelayMode.LIVE_ONLY:
+                await self._enqueue_range(
+                    runtime,
+                    start_message_id,
+                    frozen_end,
+                    BatchPhase.BACKFILL,
                 )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                runtime.mode = RuntimeMode.STOPPED
-                await self._set_task_state(task.id, TaskStatus.ERROR, None)
-                await log.aerror(
-                    "task_bootstrap_failed",
-                    task_id=task.id,
-                    error=f"{type(exc).__name__}: {exc}",
+            if runtime.stop_requested:
+                return
+            second_highwater = await self.gateway.latest_message_id(task.source_chat_id)
+            await self._set_task_state(
+                task.id, TaskStatus.CATCHING_UP, second_highwater, TaskPhase.DRAINING
+            )
+            if task.relay_mode is not RelayMode.HISTORY_ONLY and second_highwater > frozen_end:
+                await self._enqueue_range(
+                    runtime,
+                    max(start_message_id, frozen_end + 1)
+                    if task.relay_mode is RelayMode.LIVE_ONLY
+                    else frozen_end + 1,
+                    second_highwater,
+                    BatchPhase.LIVE,
                 )
+            runtime.mode = RuntimeMode.RUNNING
+            runtime.wake_event.set()
+            await log.ainfo(
+                "task_draining",
+                task_id=task.id,
+                frozen_end=frozen_end,
+                discovered_highwater=second_highwater,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            runtime.mode = RuntimeMode.STOPPED
+            runtime.stop_requested = True
+            runtime.stop_event.set()
+            await self._set_task_state(task.id, TaskStatus.ERROR, None)
+            await log.aerror(
+                "task_bootstrap_failed",
+                task_id=task.id,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        finally:
+            runtime.bootstrap_active = False
+            runtime.prefetched_through = None
+            runtime.wake_event.set()
 
     async def _finish_history_only(self, runtime: TaskRuntime, high_water: int) -> None:
         runtime.stop_requested = True
@@ -832,12 +853,21 @@ class RelaySupervisor:
             async with self.locks.task(runtime.task.id):
                 if runtime.stop_requested:
                     return
-                result = await self.scheduler.run_once(
-                    runtime.task.id,
-                    runtime.replacement_rules,
-                    runtime.detector_rules,
-                    stop_event=runtime.stop_event,
-                )
+                if runtime.prefetched_through is None:
+                    result = await self.scheduler.run_once(
+                        runtime.task.id,
+                        runtime.replacement_rules,
+                        runtime.detector_rules,
+                        stop_event=runtime.stop_event,
+                    )
+                else:
+                    result = await self.scheduler.run_once(
+                        runtime.task.id,
+                        runtime.replacement_rules,
+                        runtime.detector_rules,
+                        stop_event=runtime.stop_event,
+                        source_highwater=runtime.prefetched_through,
+                    )
             if runtime.stop_requested:
                 return
             if result in {SchedulerResult.SENT, SchedulerResult.FILTERED}:
@@ -861,6 +891,9 @@ class RelaySupervisor:
                     pass
                 continue
 
+            if runtime.bootstrap_active:
+                await self._wait_history_delay(runtime, 0.25)
+                continue
             if await self._phase(runtime) is TaskPhase.DRAINING:
                 if runtime.task.relay_mode is RelayMode.HISTORY_ONLY:
                     await self._finish_history_only(
@@ -884,6 +917,7 @@ class RelaySupervisor:
                 pass
 
     def _activate_runtime(self, runtime: TaskRuntime) -> None:
+        runtime.bootstrap_active = True
         self.runtimes[runtime.task.id] = runtime
         self.by_source.setdefault(runtime.task.source_chat_id, []).append(runtime)
         runtime.worker = asyncio.create_task(
@@ -915,7 +949,37 @@ class RelaySupervisor:
         async for batch in iter_history_batches(runtime.task.id, stream):
             if runtime.stop_requested:
                 return
-            await self._enqueue_batch(runtime, batch, phase)
+            while not runtime.stop_requested:
+                if runtime.bootstrap_active:
+                    async with self.database.session() as session:
+                        pending = list(
+                            await session.scalars(
+                                select(RelayBatch.id)
+                                .where(
+                                    RelayBatch.task_id == runtime.task.id,
+                                    RelayBatch.source_first_message_id
+                                    <= (runtime.prefetched_through or 0),
+                                    RelayBatch.status.not_in(
+                                        [BatchStatus.SUCCESS, BatchStatus.SKIPPED]
+                                    ),
+                                )
+                                .limit(self.history_prefetch_batches)
+                            )
+                        )
+                    if len(pending) >= self.history_prefetch_batches:
+                        await self._wait_history_delay(runtime, 0.25)
+                        continue
+                try:
+                    await self._enqueue_batch(runtime, batch, phase)
+                except SnapshotCapacityWait:
+                    runtime.worker_error = "等待快照容量释放；已入队批次继续按序发送，可随时暂停"
+                    await self._wait_history_delay(runtime, 1.0)
+                    continue
+                if runtime.bootstrap_active and not runtime.stop_requested:
+                    runtime.prefetched_through = batch.last_message_id
+                    runtime.worker_error = None
+                    runtime.wake_event.set()
+                break
 
     async def _enqueue_batch(
         self,
@@ -953,6 +1017,23 @@ class RelaySupervisor:
                 return
             raise
         except (ValueError, OSError, MediaTooLargeError, sqlite3.Error) as exc:
+            if (
+                runtime.bootstrap_active
+                and isinstance(exc, ValueError)
+                and any(
+                    limit in str(exc)
+                    for limit in ("MAX_TASK_SNAPSHOT_BYTES", "MAX_TOTAL_SNAPSHOT_BYTES")
+                )
+                and sum(
+                    message.media.size_bytes if message.media.size_bytes is not None else 1
+                    for message in batch.messages
+                    if message.media is not None
+                )
+                <= min(self.max_task_snapshot_bytes, self.max_total_snapshot_bytes)
+            ):
+                # Keep retention and dedupe guarantees: never delete unsent snapshots,
+                # and never silently shorten the configured retention of sent media.
+                raise SnapshotCapacityWait(str(exc)) from exc
             # Discovery must not silently lose a live post or advance the cursor
             # when no complete durable media snapshot could be created.
             await self._block_snapshot_preparation(runtime, exc)

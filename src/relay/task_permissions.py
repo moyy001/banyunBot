@@ -2,10 +2,34 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
+from relay.contracts import ChatAccess, TelegramGateway
 from relay.models import RelayTask
+
+
+async def inspect_task_route(
+    gateway: TelegramGateway, source_id: int, target_id: int, *, task_id: int = 0
+) -> tuple[ChatAccess, ChatAccess]:
+    """One contract for creation, startup and explicit task permission checks.
+
+    The process reader must read the source. An eligible sender must independently
+    satisfy the same route predicate used by MultiAccountGateway.send_batch.
+    """
+    source = await gateway.inspect_chat_access(source_id)
+    route_assignment = getattr(gateway, "route_assignment", None)
+    if route_assignment is None:
+        return source, await gateway.inspect_chat_access(target_id)
+    assignment = await route_assignment(source_id, target_id, task_id=task_id, force=True)
+    sender = next((item for item in assignment.accounts if item.get("eligible") is True), None)
+    target = ChatAccess(
+        target_id,
+        str(sender.get("target_title") or target_id) if sender else str(target_id),
+        sender is not None,
+        sender is not None,
+        sender is not None,
+    )
+    return source, target
 
 
 async def check_task_permissions(database: Any, gateway: Any, task_id: int) -> dict[str, Any]:
@@ -21,8 +45,8 @@ async def check_task_permissions(database: Any, gateway: Any, task_id: int) -> d
     if gateway is None or not bool(getattr(gateway, "has_reader", True)):
         raise ValueError("尚未登录搬运账号，请先点击登录账号完成登录，再检查频道权限")
     try:
-        source_access, target_access = await asyncio.gather(
-            gateway.inspect_chat_access(source_id), gateway.inspect_chat_access(target_id)
+        source_access, target_access = await inspect_task_route(
+            gateway, source_id, target_id, task_id=task_id
         )
     except Exception:
         # RPC error messages can contain account details or supplied invite links. They

@@ -66,12 +66,16 @@ class PersistentTaskScheduler:
         *,
         now: datetime | None = None,
         stop_event: asyncio.Event | None = None,
+        source_highwater: int | None = None,
     ) -> SchedulerResult:
         current_time = now or datetime.now(UTC)
         async with self.database.session() as session:
             repository = BatchQueueRepository(session)
             row = await repository.head(task_id)
             if row is None:
+                return SchedulerResult.IDLE
+            if source_highwater is not None and row.source_last_message_id > source_highwater:
+                # A live event can arrive before older history has been discovered.
                 return SchedulerResult.IDLE
             task = await session.get(RelayTask, task_id)
             if task is None:

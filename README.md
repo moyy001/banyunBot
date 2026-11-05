@@ -1,14 +1,18 @@
-# Telegram Channel Relay 0.8.2
+# Telegram Channel Relay 0.8.3
 
-基于 **MTProto 用户账号 + 管理 Bot** 的 Telegram 频道无来源搬运系统。当前版本为 **0.8.2**，默认运行形态是 Docker Compose、PostgreSQL 和单应用副本。
+基于 **MTProto 用户账号 + 管理 Bot** 的 Telegram 频道无来源搬运系统。当前版本为 **0.8.3**，默认运行形态是 Docker Compose、PostgreSQL 和单应用副本。
 
-版本下载：[GitHub Releases](https://github.com/moyy001/banyunBot/releases/latest)。下载 `telegram-channel-relay-v0.8.2.zip`，包内包含源码、Vue 后台和完整中文部署教程；Docker 安装时自动构建后台资源。更新说明见 [v0.8.2 发布说明](docs/releases/v0.8.2.md)。
+版本下载：[GitHub Releases](https://github.com/moyy001/banyunBot/releases/latest)。下载 `telegram-channel-relay-v0.8.3.zip`，包内包含源码、Vue 后台和完整中文部署教程；Docker 安装时自动构建后台资源。更新说明见 [v0.8.3 发布说明](docs/releases/v0.8.3.md)。
 
 当前扩展版采用 Vue PureAdmin 后台，按任务、账号、内容、通知、授权、Bot 和系统运维分类。Bot 命令菜单只显示 `/start`，日常操作使用常驻菜单和分类按钮，原有命令继续兼容。操作顺序为登录搬运账号 → 添加来源和接收频道 → 检查权限 → 选择单条独立绑定 → 开始转发。账号登录、验证码数字键盘、两步验证、账号启停和轮询、权限重检、按钮名称与顺序均可在 Bot 内完成，网页也可操作同一份数据。完整用法见 [Bot 命令与按钮操作说明](docs/BOT_COMMANDS_ZH.md)，后台来源与构建方法见 [前端说明](docs/frontend.md)。
 
 群组使用消息下方的按钮菜单：原十二个核心入口保持三列四行，管理员另有“搬运任务、设置中心、系统运维、菜单按钮设置”四个管理入口。由配置管理员或有效授权客户加入 Bot 后会自动显示菜单；日常点击功能和“主菜单”返回即可。需要填写频道、规则或后缀时，回复 Bot 点名发送的输入提示；账号登录按钮直接打开 Telegram 私聊完成登录，不跳转本地网页。绑定仍是独立的 A→B、C→D；创建后检查频道权限、调整设置，再点击开始转发。群通知在所选任务的通知设置中点击“绑定本群通知”确认即可。
 
 在原程序基础上新增默认十二个 Bot 常驻入口、按独立任务保存的词语/外链过滤、删行替换、删除用户提及、带格式及 HTML 后缀，以及用户授权、任务数和北京时间每日成功帖额度。原有搬运、账号、普通/正则替换、图片检测、节奏、通知、核对、日志和命令功能保留。网页与 Bot 查询、修改同一份任务配置。操作顺序、权限范围和额度恢复见 [参考功能使用说明](docs/REFERENCE_FEATURES_ZH.md)。这些扩展功能与当前 Vue 后台一同提供。真实搬运、替换与各模式的验收进度见 [真实验收记录](docs/REAL_ACCEPTANCE_2026-10-03.md)，其中明确区分已通过、复测中及待定项目。
+
+## 0.8.3 后台与任务工作流优化
+
+优化响应式后台、统一多账号权限检查，补搬保持暂停，修复异常筛选与任务定位，增加有界预取和增量快照清理。升级包含 `0015_snapshot_cleanup` 迁移，先备份再更新；发布不会自动升级运行实例。详见 [v0.8.3 发布说明](docs/releases/v0.8.3.md)。
 
 ## 0.8.2 后端稳定性与资源保护
 

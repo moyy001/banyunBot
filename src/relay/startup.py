@@ -11,6 +11,7 @@ from relay.db import Database
 from relay.domain import TaskStatus
 from relay.models import RelayTask
 from relay.security import redact_secret
+from relay.task_permissions import inspect_task_route
 
 log = structlog.get_logger()
 
@@ -75,11 +76,12 @@ class StartupChecker:
         for task in tasks:
             failure: str | None = None
             try:
-                source = await self.gateway.inspect_chat_access(task.source_chat_id)
-                target = await self.gateway.inspect_chat_access(task.target_chat_id)
+                source, target = await inspect_task_route(
+                    self.gateway, task.source_chat_id, task.target_chat_id, task_id=task.id
+                )
                 if not source.readable:
                     failure = "source_unreadable"
-                if not target.can_send_messages or not target.can_send_media:
+                elif not target.can_send_messages or not target.can_send_media:
                     failure = "target_not_writable"
             except Exception as exc:
                 failure = type(exc).__name__

@@ -275,6 +275,10 @@ async function createBinding() {
       start_link:
         bindingMode.value === "history_and_live" ? startLink.value.trim() : ""
     });
+    if (!Number.isSafeInteger(result.task_id) || result.task_id <= 0)
+      throw new Error(
+        "服务未返回有效绑定编号，创建结果未确认，请刷新任务列表核对"
+      );
     ElMessage.success(
       `独立绑定 #${result.task_id} 已创建并暂停；检查配置后点击开始`
     );

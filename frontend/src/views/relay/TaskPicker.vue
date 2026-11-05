@@ -12,6 +12,7 @@ const props = defineProps<{
   busy?: boolean;
   hideRefresh?: boolean;
   failed?: boolean;
+  emptyMessage?: string;
 }>();
 const {
   data: choices,
@@ -165,13 +166,16 @@ function navigate(path: string) {
       :description="
         failed
           ? '任务列表暂时无法加载，请重试。'
-          : '暂无搬运任务，先添加频道并建立来源 → 接收绑定'
+          : emptyMessage || '暂无搬运任务，先添加频道并建立来源 → 接收绑定'
       "
     >
       <el-button :disabled="busy" @click="$emit('retry')"
         >重新加载任务</el-button
       >
-      <el-button type="primary" @click="router.push('/tasks/receivers')"
+      <el-button
+        v-if="!emptyMessage"
+        type="primary"
+        @click="router.push('/tasks/receivers')"
         >前往频道绑定</el-button
       >
     </el-empty>

@@ -35,7 +35,12 @@ jobs:
       - name: Install system test tools
         run: sudo apt-get update && sudo apt-get install -y shellcheck libzbar0
       - name: Install project
-        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+        run: |
+          python -m pip install pip==26.2.1 setuptools==84.0.0 wheel==0.48.0
+          python -m pip install -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e ".[dev]"
+          python -m pip check
+          python scripts/check_locked_dependencies.py
       - name: Static and unit tests
         run: sh scripts/test.sh
       - name: Migration round trip

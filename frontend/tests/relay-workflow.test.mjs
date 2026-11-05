@@ -598,6 +598,25 @@ test("creating a task stays paused and continues to that task's settings", async
   }
 });
 
+test("creation without a real task ID is not treated as success and preserves the draft", async () => {
+  const f = await fixture("create", "/tasks/index");
+  try {
+    await f.state.open();
+    f.state.form.source_link = "https://t.me/sourceA/42";
+    f.state.form.target_id = "-10022";
+    f.context.request = async () => ({ ok: true });
+    await f.state.create();
+    assert.equal(f.state.dialog, true);
+    assert.equal(f.state.form.source_link, "https://t.me/sourceA/42");
+    assert.equal(f.context.routes.length, 0);
+    assert.equal(f.context.errors.length, 1);
+    assert.match(f.context.errors[0].message, /任务编号/);
+    assert.ok(!f.context.messages.some(message => message.type === "success"));
+  } finally {
+    f.close();
+  }
+});
+
 test("repeated creation clicks issue one request; failure leaves the draft editable", async () => {
   const f = await fixture("create", "/tasks/index");
   try {

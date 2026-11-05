@@ -59,6 +59,7 @@ export function useTaskList(
   options: {
     selectedId?: () => number | undefined;
     poll?: boolean;
+    blockedOnly?: () => boolean;
   } = {}
 ) {
   const data = shallowRef<TaskPage>();
@@ -83,6 +84,7 @@ export function useTaskList(
       status: status.value
     });
     const selected = options.selectedId?.();
+    if (options.blockedOnly?.()) params.set("blocked", "true");
     if (selected && Number.isSafeInteger(selected) && selected > 0)
       params.set("selected_id", String(selected));
     try {
@@ -107,7 +109,14 @@ export function useTaskList(
     page.value = 1;
   });
   watch(
-    [query, status, page, size, () => options.selectedId?.()],
+    [
+      query,
+      status,
+      page,
+      size,
+      () => options.selectedId?.(),
+      () => options.blockedOnly?.()
+    ],
     (values, previous) => {
       ++generation;
       clearTimeout(debounce);

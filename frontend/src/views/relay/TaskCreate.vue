@@ -73,6 +73,10 @@ async function create() {
       end_link: form.mode === "live_only" ? "" : form.end_link,
       start_paused: true
     });
+    if (!Number.isSafeInteger(result.task_id) || result.task_id <= 0)
+      throw new Error(
+        "服务未返回有效任务编号，创建结果未确认，请刷新任务列表核对"
+      );
     ElMessage.success(
       `任务 #${result.task_id} 已创建并暂停，请检查设置后手动开始。`
     );
