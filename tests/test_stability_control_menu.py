@@ -70,7 +70,9 @@ async def test_control_commits_audit_and_invalidates_overview_without_waiting_fo
         result = await response.json()
         assert result["ok"] is True
         assert result["bot_sync"] == {"pending": True}
-        assert result["task"]["paused"] is (action == "pause")
+        # Retrying requeues batches; only explicit resume changes paused state.
+        expected_paused = action != "resume"
+        assert result["task"]["paused"] is expected_paused
         if action == "retry":
             assert result["retry_count"] == 1
         # Neither the HTTP handler nor an untracked spawned task calls Telegram.
@@ -78,11 +80,11 @@ async def test_control_commits_audit_and_invalidates_overview_without_waiting_fo
         assert menu.calls == 0
         async with database.session() as session:
             stored = await session.get(RelayTask, task.id)
-            assert stored.paused is (action == "pause")
+            assert stored.paused is expected_paused
             audit = await session.scalar(select(AuditLog).where(AuditLog.action == f"web.{action}"))
             assert audit is not None
             assert audit.before["paused"] is (action != "pause")
-            assert audit.after["paused"] is (action == "pause")
+            assert audit.after["paused"] is expected_paused
             if action == "retry":
                 batch = await session.scalar(
                     select(RelayBatch).where(RelayBatch.task_id == task.id)

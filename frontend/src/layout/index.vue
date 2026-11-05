@@ -157,7 +157,7 @@ const LayHeader = defineComponent({
 </script>
 
 <template>
-  <div ref="appWrapperRef" :class="['app-wrapper', set.classes]">
+  <div ref="appWrapperRef" :class="['app-wrapper', 'relay-app', set.classes]">
     <div
       v-show="
         set.device === 'mobile' &&

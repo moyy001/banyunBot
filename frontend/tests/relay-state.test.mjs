@@ -249,6 +249,54 @@ test("manual task selection survives refresh; explicit link changes still select
   }
 });
 
+test("the global blocked inbox ignores an old healthy selection and sends the blocked filter", async () => {
+  const f = await fixture();
+  const urls = [];
+  f.context.taskPage = async path => {
+    urls.push(path);
+    const blocked =
+      new URLSearchParams(path.split("?")[1]).get("blocked") === "true";
+    return {
+      items: blocked ? [{ id: 13 }] : [{ id: 12 }, { id: 13 }],
+      total: blocked ? 1 : 2,
+      offset: 0,
+      limit: 20,
+      has_more: false,
+      selected: null
+    };
+  };
+  try {
+    const state = f.mount(f.useTaskDetails);
+    await tick();
+    assert.equal(state.id.value, 12);
+    f.context.route.path = "/tasks/failures";
+    f.context.route.query = { scope: "blocked" };
+    await tick();
+    assert.equal(state.id.value, 13);
+    assert.equal(state.data.value.task.id, 13);
+    assert.equal(
+      new URLSearchParams(urls.at(-1).split("?")[1]).get("blocked"),
+      "true"
+    );
+  } finally {
+    f.close();
+  }
+});
+
+test("invalid task detail responses do not become usable task data", async () => {
+  const f = await fixture();
+  f.context.request = async () => ({ ok: true });
+  try {
+    const state = f.mount(f.useTaskDetails);
+    await tick();
+    assert.equal(state.data.value, undefined);
+    assert.equal(f.context.errors.length, 1);
+    assert.match(f.context.errors[0].message, /任务详情响应无效/);
+  } finally {
+    f.close();
+  }
+});
+
 test("late task responses cannot overwrite the new task or notify an unmounted page", async () => {
   const f = await fixture();
   const requests = [];

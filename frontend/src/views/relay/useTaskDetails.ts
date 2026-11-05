@@ -47,6 +47,8 @@ export function useTaskDetails(
     try {
       const result = await request(`management/tasks/${id.value}`);
       if (current === generation) {
+        if (!result || typeof result.task !== "object" || !result.task)
+          throw new Error("任务详情响应无效，未更新当前任务，请刷新后重试");
         data.value = result;
         markSaved();
       }

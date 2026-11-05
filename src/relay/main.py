@@ -116,6 +116,7 @@ async def run() -> None:
         notifier,
         reconciler,
         max_task_concurrency=settings.max_task_concurrency,
+        history_prefetch_batches=settings.history_prefetch_batches,
         snapshot_root=settings.media_snapshot_dir,
         gap_scan_interval_seconds=settings.gap_scan_interval_seconds,
         max_media_bytes=settings.max_media_bytes,

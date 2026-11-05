@@ -31,6 +31,7 @@ const {
       :is-active="pureApp.sidebar.opened"
       @toggleClick="toggleSideBar"
     />
+    <span v-if="device === 'mobile'" class="relay-mobile-brand">banyunBot</span>
 
     <LaySidebarBreadCrumb
       v-if="layout !== 'mix' && device !== 'mobile'"
@@ -45,7 +46,7 @@ const {
       <!-- 全屏 -->
       <LaySidebarFullScreen id="full-screen" />
       <!-- 消息通知 -->
-      
+
       <!-- 退出登录 -->
       <el-dropdown trigger="click">
         <span class="el-dropdown-link navbar-bg-hover select-none">
@@ -64,13 +65,15 @@ const {
           </el-dropdown-menu>
         </template>
       </el-dropdown>
-      <span
+      <button
+        type="button"
         class="set-icon navbar-bg-hover"
         title="打开系统配置"
+        aria-label="打开系统配置"
         @click="onPanel"
       >
         <IconifyIconOffline :icon="Setting" />
-      </span>
+      </button>
     </div>
   </div>
 </template>

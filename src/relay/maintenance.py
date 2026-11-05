@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import structlog
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from relay.config import Settings
 from relay.db import Database
@@ -72,24 +72,7 @@ class MaintenanceService:
                 delete(BotConversation).where(BotConversation.expires_at < now)
             )
             purged_fsm = affected_rows(expired_fsm)
-            snapshot_rows = list(
-                (
-                    await session.execute(
-                        select(
-                            RelayBatch.id, RelayBatch.payload, RelayBatch.delivered_payload
-                        ).where(
-                            RelayBatch.status.in_([BatchStatus.SUCCESS, BatchStatus.SKIPPED]),
-                            RelayBatch.completed_at.is_not(None),
-                            RelayBatch.completed_at < snapshot_cutoff,
-                        )
-                    )
-                ).all()
-            )
-        purged_snapshots = await asyncio.to_thread(
-            self._purge_snapshot_files,
-            [(row.id, row.payload + (row.delivered_payload or [])) for row in snapshot_rows],
-            self.settings.media_snapshot_dir,
-        )
+        purged_snapshots = await self._purge_expired_snapshots(snapshot_cutoff, now)
         await asyncio.to_thread(
             cleanup_image_api_cache, self.settings.media_snapshot_dir, snapshot_cutoff
         )
@@ -115,6 +98,49 @@ class MaintenanceService:
                 purged_snapshots=purged_snapshots,
             )
 
+    async def _purge_expired_snapshots(self, cutoff: datetime, now: datetime) -> int:
+        """Bound memory and work per cycle; checkpoint only after disk cleanup succeeds."""
+        purged = 0
+        cursor = 0
+        for _ in range(5):  # At most 1,000 records, 200 JSON payloads in memory at once.
+            async with self.database.session() as session:
+                rows = list(
+                    (
+                        await session.execute(
+                            select(RelayBatch.id, RelayBatch.payload, RelayBatch.delivered_payload)
+                            .where(
+                                RelayBatch.id > cursor,
+                                RelayBatch.snapshots_purged_at.is_(None),
+                                RelayBatch.status.in_([BatchStatus.SUCCESS, BatchStatus.SKIPPED]),
+                                RelayBatch.completed_at < cutoff,
+                            )
+                            .order_by(RelayBatch.id)
+                            .limit(200)
+                        )
+                    ).all()
+                )
+            if not rows:
+                break
+            purged += await asyncio.to_thread(
+                self._purge_snapshot_files,
+                [(row.id, row.payload + (row.delivered_payload or [])) for row in rows],
+                self.settings.media_snapshot_dir,
+            )
+            ids = [row.id for row in rows]
+            async with self.database.session() as session:
+                await session.execute(
+                    update(RelayBatch)
+                    .where(
+                        RelayBatch.id.in_(ids),
+                        RelayBatch.status.in_([BatchStatus.SUCCESS, BatchStatus.SKIPPED]),
+                        RelayBatch.completed_at < cutoff,
+                        RelayBatch.snapshots_purged_at.is_(None),
+                    )
+                    .values(snapshots_purged_at=now)
+                )
+            cursor = ids[-1]
+        return purged
+
     @staticmethod
     def _purge_snapshot_files(
         rows: list[tuple[int, list[dict[str, object]]]], snapshot_root: Path
@@ -137,6 +163,10 @@ class MaintenanceService:
                 except ValueError:
                     continue
                 if not deleted:
+                    if candidate.exists():
+                        # A live reservation can defer deletion. Do not checkpoint
+                        # the batch as purged while its file still needs cleanup.
+                        raise OSError("snapshot cleanup deferred by an active reservation")
                     continue
                 purged += 1
                 parent = candidate.parent

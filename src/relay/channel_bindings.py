@@ -10,6 +10,7 @@ from relay.channel_catalog import ChannelCatalogService
 from relay.contracts import ResolvedMessageLink
 from relay.domain import RelayMode, TaskStatus
 from relay.pacing import IMMEDIATE_PACING, ORIGINAL_PACING
+from relay.task_permissions import inspect_task_route
 from relay.task_service import TaskApplicationService, TaskDraft
 
 
@@ -55,7 +56,9 @@ async def create_catalog_binding(
                         resolved, receiver.chat_id, RelayMode.LIVE_ONLY
                     )
                 else:
-                    target_access = await gateway.inspect_chat_access(receiver.chat_id)
+                    _, target_access = await inspect_task_route(
+                        gateway, source.chat_id, receiver.chat_id
+                    )
                     if not target_access.can_send_messages or not target_access.can_send_media:
                         raise ValueError("请先授予搬运账号接收频道的发帖和媒体权限")
                     if await service.tasks.would_create_cycle(source.chat_id, receiver.chat_id):

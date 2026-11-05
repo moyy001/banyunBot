@@ -7,11 +7,15 @@ const selectedTask = ref<number>();
 export function useTaskSelection(options: { canLeave?: () => boolean } = {}) {
   const route = useRoute();
   const router = useRouter();
+  const blockedOnly = () => route.query.scope === "blocked";
   const { data, loading, failed, refresh } = useTaskList({
     selectedId: () =>
       route.query.task !== undefined
         ? Number(route.query.task)
-        : selectedTask.value
+        : blockedOnly()
+          ? undefined
+          : selectedTask.value,
+    blockedOnly
   });
   const tasks = computed(() => {
     const values = data.value?.items || [];
@@ -40,7 +44,9 @@ export function useTaskSelection(options: { canLeave?: () => boolean } = {}) {
       const explicit = route.query.task !== undefined;
       const wanted = explicit
         ? Number(route.query.task)
-        : current.value || selectedTask.value;
+        : blockedOnly()
+          ? undefined
+          : current.value || selectedTask.value;
       select(
         tasks.value.find(task => task.id === wanted)?.id ||
           (explicit ? undefined : value.items[0]?.id),

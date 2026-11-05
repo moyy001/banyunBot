@@ -1,10 +1,18 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { request, notifyError } from "@/api/relay";
 import { useTaskDetails } from "./useTaskDetails";
 import TaskPicker from "./TaskPicker.vue";
 const busy = ref(false);
+const route = useRoute();
+const router = useRouter();
+function showAllTasks() {
+  const query = { ...route.query };
+  delete query.scope;
+  void router.replace({ query });
+}
 const { tasks, id, data, loading, failed, refreshTasks, load } = useTaskDetails(
   {
     busy: () => busy.value
@@ -49,13 +57,23 @@ async function action(batch?: any, receipt = "unknown") {
 <template>
   <el-card shadow="never"
     ><template #header>失败与补搬</template
+    ><el-alert
+      v-if="route.query.scope === 'blocked'"
+      class="mb-4"
+      type="info"
+      :closable="false"
+      title="当前优先显示有阻塞批次的任务；补搬只重新入队，不会恢复暂停任务。"
+      ><el-button link @click="showAllTasks">查看全部任务</el-button></el-alert
     ><TaskPicker
       v-model="id"
       :tasks="tasks"
+      :empty-message="
+        route.query.scope === 'blocked' ? '暂无需要处理的阻塞任务' : undefined
+      "
       :failed="failed"
-      @retry="refreshTasks"
       :loading="loading"
       :busy="busy"
+      @retry="refreshTasks"
       @refresh="load"
     />
     <template v-if="data"

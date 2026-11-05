@@ -27,7 +27,7 @@ from telethon.errors import (
 )
 from telethon.sessions import StringSession
 
-from relay.contracts import FloodWait, ResolvedChannel
+from relay.contracts import ChatAccess, FloodWait, ResolvedChannel
 from relay.domain import MessageBatch, SourceMessage
 from relay.telegram_gateway import TelethonGateway
 
@@ -340,6 +340,27 @@ class MultiAccountGateway:
         )
         return any(state is True for state in states)
 
+    async def list_writable_targets(self, limit: int = 40) -> list[ChatAccess]:
+        """Creation choices include senders other than the primary reader."""
+        if limit <= 0:
+            return []
+        async with self._lock:
+            gateways = list(self.gateways)
+        results = await asyncio.gather(
+            *(gateway.list_writable_targets(limit=limit) for _, gateway in gateways),
+            return_exceptions=True,
+        )
+        targets: dict[int, ChatAccess] = {}
+        for result in results:
+            if isinstance(result, BaseException):
+                continue
+            for target in result:
+                if target.can_send_messages and target.can_send_media:
+                    targets.setdefault(target.chat_id, target)
+        if not targets and results and all(isinstance(item, BaseException) for item in results):
+            raise RuntimeError("无法读取任何发送账号的接收频道，请检查账号与网络")
+        return list(targets.values())[:limit]
+
     async def send_batch(self, target_chat_id: int, batch: MessageBatch) -> list[int]:
         needs_premium = any(
             entity.kind == "MessageEntityCustomEmoji"
@@ -463,6 +484,7 @@ class MultiAccountGateway:
                 "source_readable": source.readable,
                 "target_send_messages": target.can_send_messages,
                 "target_send_media": target.can_send_media,
+                "target_title": target.title,
                 "premium": premium,
                 "reason": ",".join(reasons),
             }

@@ -336,6 +336,7 @@ class RelayBatch(TimestampMixin, Base):
         UniqueConstraint("task_id", "batch_key", name="uq_relay_batch_key"),
         Index("ix_relay_batch_order", "task_id", "source_first_message_id"),
         Index("ix_relay_batch_status", "task_id", "status"),
+        Index("ix_relay_batch_snapshot_cleanup", "snapshots_purged_at", "completed_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
@@ -351,6 +352,7 @@ class RelayBatch(TimestampMixin, Base):
     member_message_ids: Mapped[list[int]] = mapped_column(JSON, nullable=False)
     payload: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False)
     delivered_payload: Mapped[list[dict[str, object]] | None] = mapped_column(JSON)
+    snapshots_purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     filter_reason: Mapped[str | None] = mapped_column(String(500))
     phase: Mapped[BatchPhase] = mapped_column(enum_values(BatchPhase), nullable=False)
     status: Mapped[BatchStatus] = mapped_column(
