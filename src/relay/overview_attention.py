@@ -39,15 +39,22 @@ async def overview_attention(
             .subquery()
         )
         rows = (
-            await session.execute(
-                select(
-                    RelayTask.id, RelayTask.source_title, RelayTask.target_title, blockers.c.reason
+            (
+                await session.execute(
+                    select(
+                        RelayTask.id,
+                        RelayTask.source_title,
+                        RelayTask.target_title,
+                        blockers.c.reason,
+                    )
+                    .join(blockers, RelayTask.id == blockers.c.task_id)
+                    .order_by(blockers.c.reason, RelayTask.id.desc())
+                    .limit(_LIMIT + 1)
                 )
-                .join(blockers, RelayTask.id == blockers.c.task_id)
-                .order_by(blockers.c.reason, RelayTask.id.desc())
-                .limit(_LIMIT + 1)
             )
-        ).tuples().all()
+            .tuples()
+            .all()
+        )
 
     items: list[dict[str, object]] = [
         {"task_id": tid, "source": source, "target": target, "reason": _REASONS[rank]}
