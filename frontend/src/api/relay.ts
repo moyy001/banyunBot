@@ -47,6 +47,20 @@ export interface AuditRecord {
   issue_details?: AuditIssue[];
   completed_at: string;
 }
+export type AttentionReason =
+  | "ambiguous"
+  | "failed"
+  | "unsupported"
+  | "task_error"
+  | "telegram_wait";
+
+export interface AttentionItem {
+  task_id: number;
+  source: string;
+  target: string;
+  reason: AttentionReason;
+}
+
 export interface Overview {
   generated_at: string;
   onboarding?: {
@@ -64,6 +78,7 @@ export interface Overview {
     failed_batches: number;
     telegram_premium: boolean | null;
   };
+  attention?: { items: AttentionItem[]; limited: boolean };
   tasks: Task[];
   audits: AuditRecord[];
   logs: any[];

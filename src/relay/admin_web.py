@@ -37,6 +37,7 @@ from relay.operator_tools import (
     setup_payload,
 )
 from relay.operator_ui import OPERATOR_HTML
+from relay.overview_attention import overview_attention
 from relay.queueing import BatchQueueRepository
 from relay.reconciliation import RelayReconciler
 from relay.repositories import ProcessingRepository
@@ -1054,6 +1055,9 @@ async def _overview_payload(
             )
             or 0
         )
+        attention = await overview_attention(
+            session, getattr(supervisor, "timings", None), tasks, has_blockers=bool(failed_batches)
+        )
         audits = list(
             await session.scalars(
                 select(RelayAuditRun).order_by(RelayAuditRun.created_at.desc()).limit(20)
@@ -1094,6 +1098,7 @@ async def _overview_payload(
             "telegram_premium": telegram_premium,
             "custom_emoji_protection": True,
         },
+        "attention": attention,
         "tasks": task_items,
         "audits": [
             {

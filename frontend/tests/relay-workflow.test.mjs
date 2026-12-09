@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { compileScript, parse } from "vue/compiler-sfc";
 import { transformWithEsbuild } from "vite";
-import { createRenderer, nextTick, reactive } from "vue";
+import { renderToString } from "vue/server-renderer";
+import { createRenderer, createSSRApp, h, nextTick, reactive } from "vue";
 
 let fixtureId = 0;
 const fixtures = new Map();
@@ -191,7 +192,8 @@ async function fixture(page = "channels", path = "/tasks/sources") {
     "@/api/relay": stubs,
     "./TaskCreate.vue": stubs,
     "./PacingFields.vue": stubs,
-    "@/views/relay/TaskCreate.vue": stubs
+    "@/views/relay/TaskCreate.vue": stubs,
+    "@/views/relay/OverviewAttention.vue": stubs
   };
   function rewriteImports(code) {
     return code.replace(/from\s*(["'])(.*?)\1/g, (match, quote, name) =>
@@ -786,4 +788,71 @@ test("account list, assignment browsing and explicit per-task permission checks 
   } finally {
     f.close();
   }
+});
+
+test("overview offers only safe, task-specific actions for unconfirmed delivery and rate limits", async () => {
+  const filename = "OverviewAttention.vue";
+  const source = await readFile(
+    new URL("../src/views/relay/OverviewAttention.vue", import.meta.url),
+    "utf8"
+  );
+  const sfc = parse(source, { filename });
+  const script = compileScript(sfc.descriptor, {
+    id: "overview-attention-test",
+    inlineTemplate: true
+  });
+  const result = await transformWithEsbuild(script.content, filename, {
+    loader: "ts"
+  });
+  const { default: component } = await import(
+    asModule(
+      result.code.replace(/from "vue"/g, `from "${import.meta.resolve("vue")}"`)
+    )
+  );
+  const snapshot = overview(
+    { account_ready: false },
+    { tasks: 2, failed_batches: 1 }
+  );
+  snapshot.attention = {
+    limited: false,
+    items: [
+      {
+        task_id: 123,
+        source: "<source>",
+        target: "target",
+        reason: "ambiguous"
+      },
+      {
+        task_id: 456,
+        source: "source2",
+        target: "target2",
+        reason: "telegram_wait"
+      }
+    ]
+  };
+  const app = createSSRApp(component, { snapshot });
+  app.component("RouterLink", {
+    props: ["to"],
+    setup(props, { slots }) {
+      return () =>
+        h(
+          "a",
+          {
+            href:
+              typeof props.to === "string"
+                ? props.to
+                : props.to.path + "?" + new URLSearchParams(props.to.query)
+          },
+          slots.default?.()
+        );
+    }
+  });
+  const html = await renderToString(app);
+  assert.match(html, /待处理任务/);
+  assert.match(html, /先核对目标频道是否收到/);
+  assert.ok(html.includes("/tasks/failures?scope=blocked&amp;task=123"));
+  assert.ok(html.includes("/admin/tasks/456/latency"));
+  assert.match(html, /&lt;source&gt;/);
+  assert.match(html, /搬运账号未就绪/);
+  assert.doesNotMatch(html, /<button/);
 });

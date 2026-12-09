@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { useRouter } from "vue-router";
 import { dateText } from "@/api/relay";
 import { useOverview } from "@/views/relay/useOverview";
+import OverviewAttention from "@/views/relay/OverviewAttention.vue";
 import TaskCreate from "@/views/relay/TaskCreate.vue";
 defineOptions({ name: "Welcome" });
 const router = useRouter();
@@ -65,6 +66,7 @@ const taskStatus = (task: any) =>
       class="mb-5"
       title="数据更新失败，当前保留上次结果。请检查连接后重试。"
     />
+    <OverviewAttention v-if="data" :snapshot="data" />
     <dl
       class="relay-metrics"
       aria-label="运行统计"
@@ -87,22 +89,6 @@ const taskStatus = (task: any) =>
         }}</small>
       </div>
     </dl>
-    <div v-if="data?.summary.failed_batches" class="relay-attention">
-      <span
-        ><strong>{{ data.summary.failed_batches }} 个异常批次待处理</strong
-        ><span class="relay-text-muted">
-          · 先核对目标频道，再决定是否补搬</span
-        ></span
-      >
-      <el-button
-        link
-        type="primary"
-        @click="
-          router.push({ path: '/tasks/failures', query: { scope: 'blocked' } })
-        "
-        >查看异常 →</el-button
-      >
-    </div>
     <section v-if="data && !data.summary.tasks" class="relay-onboarding">
       <h2>完成配置，创建第一个任务</h2>
       <p>登录账号 → 登记频道 → 建立绑定 → 检查设置后开始搬运。</p>
