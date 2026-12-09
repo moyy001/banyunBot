@@ -83,6 +83,14 @@ def test_complete_backup_and_restore_with_postgres_and_real_volumes(tmp_path) ->
         docker("up", "--build", "-d", "--wait")
         docker("exec", "-T", "app", "alembic", "upgrade", "head")
         sql("CREATE TABLE backup_probe (value text); INSERT INTO backup_probe VALUES ('saved');")
+        sql(
+            "INSERT INTO relay_tasks "
+            "(source_chat_id, source_title, target_chat_id, target_title, "
+            "start_message_id, normalized_start_message_id, status, paused, "
+            "failure_count, today_success_count, version, delivery_cursor) "
+            "VALUES (-10001, 'test source', -10002, 'test target', "
+            "1, 1, 'running', false, 0, 0, 1, 37);"
+        )
         docker(
             "exec",
             "-T",
@@ -108,6 +116,7 @@ def test_complete_backup_and_restore_with_postgres_and_real_volumes(tmp_path) ->
         )
         run("sh", "scripts/restore.sh", str(backup), input="RESTORE\n")
         assert sql("SELECT value FROM backup_probe") == "saved"
+        assert sql("SELECT paused, status, delivery_cursor FROM relay_tasks") == "t|paused|37"
         contents = docker(
             "exec",
             "-T",
@@ -124,5 +133,31 @@ def test_complete_backup_and_restore_with_postgres_and_real_volumes(tmp_path) ->
         assert rejected.returncode != 0
         assert docker("ps", "--status", "running", "-q", "app").stdout.strip()
         assert sql("SELECT value FROM backup_probe") == "saved"
+
+        # Exercise encrypted backup/restore against the same real database and volumes.
+        if shutil.which("age") and shutil.which("age-keygen"):
+            identity = tmp_path / "test-only.agekey"
+            run("age-keygen", "-o", str(identity))
+            public = run("age-keygen", "-y", str(identity)).stdout
+            recipients = project / ".local" / "backup-recipients"
+            recipients.parent.mkdir(exist_ok=True)
+            recipients.write_text(public, encoding="utf-8")
+            environment["RELAY_BACKUP_ENCRYPTION"] = "age"
+            environment["RELAY_BACKUP_IDENTITY_FILE"] = str(identity)
+            encrypted_dir = project / "encrypted"
+            sql("UPDATE relay_tasks SET paused=false, status='running', delivery_cursor=41;")
+            run("sh", "scripts/backup.sh", str(encrypted_dir))
+            encrypted = next(encrypted_dir.glob("*.backup"))
+            assert (encrypted / "FORMAT").read_text().strip() == "telegram-relay-age-v1"
+            assert {p.name for p in encrypted.iterdir()} == {
+                "FORMAT",
+                "database.dump.age",
+                "volumes.tar.age",
+                "config.env.age",
+                "SHA256SUMS.age",
+            }
+            sql("UPDATE relay_tasks SET delivery_cursor=99;")
+            run("sh", "scripts/restore.sh", str(encrypted), input="RESTORE\n")
+            assert sql("SELECT paused, status, delivery_cursor FROM relay_tasks") == "t|paused|41"
     finally:
         docker("down", "-v", "--remove-orphans")

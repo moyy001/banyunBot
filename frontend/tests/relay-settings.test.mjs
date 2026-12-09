@@ -686,3 +686,24 @@ test("cancelled menu discard keeps the draft and dirty menu cannot synchronize",
     f.close();
   }
 });
+
+test("source deletion needs explicit confirmation to enable but not to turn off", async () => {
+  const f = await fixture();
+  try {
+    await tick();
+    f.state.data.task.sync_deletions = true;
+    f.context.confirm = () => Promise.reject("cancel");
+    await f.state.save();
+    assert.equal(f.posts().length, 0);
+    f.context.confirm = () => Promise.resolve();
+    await f.state.save();
+    assert.equal(f.posts()[0].payload.sync_deletions, true);
+    const confirms = f.context.confirmations.length;
+    f.state.data.task.sync_deletions = false;
+    await f.state.save();
+    assert.equal(f.posts()[1].payload.sync_deletions, false);
+    assert.equal(f.context.confirmations.length, confirms);
+  } finally {
+    f.close();
+  }
+});

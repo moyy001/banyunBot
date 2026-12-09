@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import {
   ElMessage,
   ElMessageBox,
@@ -14,7 +14,25 @@ const route = useRoute();
 const router = useRouter();
 const isAssignmentPage = computed(() => route.path.includes("assignments"));
 const accounts = ref<any[]>([]);
-const assignments = ref<any[]>([]);
+interface Assignment {
+  task_id: number;
+  source: string;
+  target: string;
+  checked_at: string | null;
+  stale: boolean;
+  accounts: {
+    label: string;
+    eligible: boolean;
+    premium: boolean | null;
+    reason: string;
+  }[];
+}
+const assignments = ref<Assignment[]>([]);
+const page = ref(1);
+const pageSize = 10;
+const total = ref(0);
+const checkingId = ref<number>();
+let loadSequence = 0;
 const rotation = ref(false);
 const loading = ref(false);
 const attempted = ref(false);
@@ -139,18 +157,41 @@ function reasonText(reason: string, eligible: boolean) {
 const limit = (value: boolean | null) =>
   value === true ? "受限" : value === false ? "正常" : "未知";
 async function load() {
-  if (loading.value) return;
+  if (!route.path.startsWith("/accounts/")) return;
+  const sequence = ++loadSequence;
+  const currentPage = page.value;
   loading.value = true;
   try {
-    const data = await request("accounts");
-    accounts.value = data.accounts;
-    assignments.value = data.assignments || [];
-    rotation.value = data.rotation_enabled !== false;
+    if (isAssignmentPage.value) {
+      const data = await request<{
+        assignments: Assignment[];
+        total: number;
+        rotation_enabled: boolean;
+      }>(
+        `accounts/assignments?offset=${(currentPage - 1) * pageSize}&limit=${pageSize}`
+      );
+      if (sequence !== loadSequence) return;
+      total.value = data.total;
+      const lastPage = Math.max(1, Math.ceil(data.total / pageSize));
+      if (currentPage > lastPage) {
+        page.value = lastPage;
+        return;
+      }
+      assignments.value = data.assignments;
+      rotation.value = data.rotation_enabled;
+    } else {
+      const data = await request("accounts");
+      if (sequence !== loadSequence) return;
+      accounts.value = data.accounts;
+      rotation.value = data.rotation_enabled !== false;
+    }
   } catch (error) {
-    notifyError(error);
+    if (sequence === loadSequence) notifyError(error);
   } finally {
-    loading.value = false;
-    attempted.value = true;
+    if (sequence === loadSequence) {
+      loading.value = false;
+      attempted.value = true;
+    }
   }
 }
 function add() {
@@ -280,27 +321,42 @@ async function toggleRotation() {
     operation.value = "";
   }
 }
-async function checkPermissions() {
-  if (loading.value || operation.value) return;
-  loading.value = true;
+async function checkPermissions(taskId: number) {
+  if (checkingId.value !== undefined || operation.value) return;
+  checkingId.value = taskId;
   try {
-    const data = await request("accounts/assignments/refresh", {});
-    assignments.value = data.assignments || [];
-    ElMessage.success("频道权限检测完成");
+    await request("accounts/assignments/refresh", { task_id: taskId });
+    ElMessage.success(`任务 #${taskId} 权限检测完成`);
+    if (isAssignmentPage.value) await load();
   } catch (error) {
     notifyError(error);
   } finally {
-    loading.value = false;
+    checkingId.value = undefined;
   }
 }
+watch([() => route.path, page], () => {
+  ++loadSequence;
+  assignments.value = [];
+  attempted.value = false;
+  load();
+});
 let timer: ReturnType<typeof setInterval>;
 onMounted(() => {
   load();
   timer = setInterval(() => {
-    if (!document.hidden && !dialog.value) load();
+    if (
+      !document.hidden &&
+      !dialog.value &&
+      !loading.value &&
+      checkingId.value === undefined
+    )
+      load();
   }, 15000);
 });
-onUnmounted(() => clearInterval(timer));
+onUnmounted(() => {
+  ++loadSequence;
+  clearInterval(timer);
+});
 </script>
 
 <template>
@@ -440,19 +496,22 @@ onUnmounted(() => clearInterval(timer));
               :disabled="!!operation || loading"
               active-text="自动轮询"
               @change="toggleRotation"
-            /><el-button :loading="loading" @click="checkPermissions"
-              >重新检测权限</el-button
+            /><el-button :loading="loading" @click="load"
+              >刷新缓存列表</el-button
             >
           </div>
         </div></template
       >
+      <p class="text-gray-500 text-sm mb-3">
+        此列表只读取缓存，不会查询 Telegram。展开任务可单独检测权限。
+      </p>
       <el-collapse v-if="assignments.length"
         ><el-collapse-item
           v-for="task in assignments"
           :key="task.task_id"
           :name="task.task_id"
-          :title="`#${task.task_id} ${task.source} → ${task.target}`"
-          ><el-table :data="task.accounts"
+          :title="`#${task.task_id} ${task.source} → ${task.target} · ${task.checked_at ? (task.stale ? '缓存已过期' : '已缓存') : '尚未检测'}`"
+          ><el-table v-if="task.checked_at" :data="task.accounts"
             ><el-table-column prop="label" label="账号" /><el-table-column
               label="分配状态"
               ><template #default="{ row }"
@@ -471,17 +530,35 @@ onUnmounted(() => clearInterval(timer));
             ></el-table
           >
           <p class="text-gray-400 text-sm mt-2">
-            最近检测 {{ dateText(task.checked_at) }}
+            {{
+              task.checked_at
+                ? "最近检测 " + dateText(task.checked_at)
+                : "尚无检测记录"
+            }}
+            <el-button
+              link
+              type="primary"
+              :loading="checkingId === task.task_id"
+              :disabled="
+                checkingId !== undefined && checkingId !== task.task_id
+              "
+              @click="checkPermissions(task.task_id)"
+              >检测此任务</el-button
+            >
           </p></el-collapse-item
         ></el-collapse
       ><el-skeleton
         v-else-if="!attempted || loading"
         :rows="4"
         :animated="false"
-      /><el-empty
-        v-else
-        description="创建任务后，系统会自动检测并分配合格账号"
-        :image-size="65"
+      /><el-empty v-else description="暂无搬运任务" :image-size="65" />
+      <el-pagination
+        v-if="total > pageSize"
+        v-model:current-page="page"
+        :page-size="pageSize"
+        :total="total"
+        layout="prev, pager, next, total"
+        class="mt-4"
       />
     </el-card>
     <el-collapse v-if="!isAssignmentPage"

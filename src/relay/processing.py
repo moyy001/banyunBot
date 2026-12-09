@@ -11,6 +11,7 @@ from relay.config import Settings
 from relay.content_policy import FilteredBatch, apply_content_policy, load_content_settings
 from relay.contracts import AmbiguousDeliveryError, FloodWait, Notifier, TelegramGateway
 from relay.db import Database
+from relay.delivery_timing import timed_stage
 from relay.detectors import DetectionPipeline
 from relay.domain import DetectionHit, MessageBatch
 from relay.image_api import ImageApiService
@@ -207,10 +208,11 @@ class BatchProcessor:
             processing_marked = False
             while True:
                 try:
-                    if stop_event is None:
-                        await self.rate_limiter.wait()
-                    else:
-                        await self.rate_limiter.wait(stop_event)
+                    with timed_stage("account_wait"):
+                        if stop_event is None:
+                            await self.rate_limiter.wait()
+                        else:
+                            await self.rate_limiter.wait(stop_event)
                     allowance = await reserve_delivery(
                         self.database,
                         task.id,
@@ -225,7 +227,8 @@ class BatchProcessor:
                         processing_marked = True
                     if stop_event is not None and stop_event.is_set():
                         raise DeliveryPaused("已在发送前安全停止")
-                    target_ids = await self.gateway.send_batch(task.target_chat_id, transformed)
+                    with timed_stage("send"):
+                        target_ids = await self.gateway.send_batch(task.target_chat_id, transformed)
                     if len(target_ids) != len(transformed.messages):
                         mismatch = DeliveryInvariantError(
                             "target member count mismatch: "
@@ -254,7 +257,8 @@ class BatchProcessor:
                     # Server-mandated waiting is not a failed attempt. Stay in this inner loop.
                     await log.awarning("flood_wait", task_id=task.id, seconds=exc.seconds)
                     await self.rate_limiter.flood_wait(exc.seconds)
-                    await wait_or_stop(exc.seconds + 1, stop_event)
+                    with timed_stage("telegram_wait"):
+                        await wait_or_stop(exc.seconds + 1, stop_event)
                     continue
                 except DeliveryInvariantError as exc:
                     await self._final_failure(task.id, batch, exc)
@@ -286,7 +290,8 @@ class BatchProcessor:
                         delay=delay,
                         error=type(exc).__name__,
                     )
-                    await wait_or_stop(delay, stop_event)
+                    with timed_stage("retry_wait"):
+                        await wait_or_stop(delay, stop_event)
                     break
         return None
 

@@ -233,6 +233,7 @@ def register_management_routes(
                     "target": item.target_title,
                     "mode": item.relay_mode.value,
                     "paused": item.paused,
+                    "sync_deletions": item.delete_sync_enabled_at is not None,
                     "revision": item.version,
                     "history": pacing_payload(pacing_from_task(item)),
                     "live": pacing_payload(pacing_from_live_task(item)),
@@ -306,6 +307,8 @@ def register_management_routes(
                 },
                 status=409,
             )
+        if "sync_deletions" in value and not isinstance(value["sync_deletions"], bool):
+            raise fail("跟随源帖删除必须为布尔值")
         result = await apply_task_configuration(
             database,
             gateway,
@@ -315,6 +318,7 @@ def register_management_routes(
             history=history,
             live=live,
             expected_revision=revision,
+            sync_deletions=value.get("sync_deletions"),
         )
         # Audit is already committed by the application service. Telegram menu editing
         # remains on its periodic synchronization path, not this save's critical path.

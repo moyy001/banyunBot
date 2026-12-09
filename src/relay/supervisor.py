@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from relay.batching import BatchAssembler, iter_history_batches
 from relay.contracts import TelegramGateway
 from relay.db import Database
+from relay.delete_sync import mirror_channel_delete
 from relay.domain import (
     BatchPhase,
     BatchStatus,
@@ -130,6 +131,7 @@ class RelaySupervisor:
         self.min_free_disk_bytes = min_free_disk_bytes
         self.max_concurrent_downloads = max_concurrent_downloads
         self.scheduler = PersistentTaskScheduler(database, processor, notifier, reconciler)
+        self.timings = self.scheduler.timings
 
     async def start(self) -> None:
         self._closing = False
@@ -139,6 +141,9 @@ class RelaySupervisor:
         if install is None:
             raise RuntimeError("Telegram gateway does not support live event installation")
         install(self.on_live_message)
+        install_deletes = getattr(self.gateway, "install_delete_handler", None)
+        if install_deletes is not None:
+            install_deletes(self.on_channel_delete)
 
         async with self.database.session() as session:
             await BatchQueueRepository(session).recover_inflight()
@@ -356,6 +361,36 @@ class RelaySupervisor:
             await asyncio.gather(*pending, return_exceptions=True)
         self._finalizers.clear()
 
+    async def on_channel_delete(self, source: int, ids: list[int]) -> None:
+        async def handle(runtime: TaskRuntime) -> None:
+            def active() -> bool:
+                return (
+                    not self._closing
+                    and not runtime.stop_requested
+                    and self.runtimes.get(runtime.task.id) is runtime
+                )
+
+            remove = getattr(self.gateway, "delete_channel_messages", None)
+            if remove is not None and runtime.task.delete_sync_enabled_at is not None and active():
+                try:
+                    await mirror_channel_delete(
+                        self.database,
+                        runtime.task.id,
+                        source,
+                        ids,
+                        remove,
+                        active,
+                        getattr(getattr(self.processor, "settings", None), "admin_user_ids", ()),
+                    )
+                except Exception as exc:
+                    await log.aerror(
+                        "source_delete_handler_failed",
+                        task_id=runtime.task.id,
+                        error=type(exc).__name__,
+                    )
+
+        await asyncio.gather(*(handle(rt) for rt in tuple(self.by_source.get(source, ()))))
+
     async def on_live_message(self, message: SourceMessage) -> None:
         for runtime in self.by_source.get(message.chat_id, ()):  # tasks stay independent
             if runtime.bootstrap_active:
@@ -369,7 +404,13 @@ class RelaySupervisor:
                     # Telegram can deliver an old update after a new runtime has been activated.
                     # Freezing the cursor and skipping rows already in the queue is not enough.
                     continue
-            batch = await self.assembler.from_message(runtime.task.id, message)
+            if message.grouped_id is not None:
+                with self.timings.before_queue(
+                    runtime.task.id, message.message_id, message.message_id, "album"
+                ):
+                    batch = await self.assembler.from_message(runtime.task.id, message)
+            else:
+                batch = await self.assembler.from_message(runtime.task.id, message)
             if runtime.stop_requested:
                 continue
             await self._enqueue_batch(runtime, batch, BatchPhase.LIVE)
@@ -1001,17 +1042,23 @@ class RelaySupervisor:
                 # forwarding a partial or previously excluded source post.
                 return
         try:
-            frozen = await materialize_batch(
-                self.gateway,
-                batch,
-                self.snapshot_root,
-                max_media_bytes=self.max_media_bytes,
-                max_task_snapshot_bytes=self.max_task_snapshot_bytes,
-                max_total_snapshot_bytes=self.max_total_snapshot_bytes,
-                min_free_disk_bytes=self.min_free_disk_bytes,
-                max_concurrent_downloads=self.max_concurrent_downloads,
-                stop_event=runtime.stop_event,
-            )
+            with self.timings.before_queue(
+                runtime.task.id,
+                batch.first_message_id,
+                batch.last_message_id,
+                "snapshot" if any(m.media is not None for m in batch.messages) else "prepare",
+            ):
+                frozen = await materialize_batch(
+                    self.gateway,
+                    batch,
+                    self.snapshot_root,
+                    max_media_bytes=self.max_media_bytes,
+                    max_task_snapshot_bytes=self.max_task_snapshot_bytes,
+                    max_total_snapshot_bytes=self.max_total_snapshot_bytes,
+                    min_free_disk_bytes=self.min_free_disk_bytes,
+                    max_concurrent_downloads=self.max_concurrent_downloads,
+                    stop_event=runtime.stop_event,
+                )
         except SnapshotDownloadStopped:
             if runtime.stop_requested:
                 return

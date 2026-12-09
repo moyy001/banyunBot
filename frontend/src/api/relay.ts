@@ -91,6 +91,8 @@ const errors: Record<string, string> = {
   phone_login_pending:
     "该手机号正在登录，请继续原来的验证步骤，不会重复发送验证码",
   account_verification_unavailable: "暂时无法核实已有账号，请稍后重试",
+  assignment_refresh_busy: "已有任务正在检测权限，请稍后重试",
+  assignment_timeout: "权限检测超时，原有缓存未更新",
   setup_busy: "配置检查正在进行，请稍后重试",
   preview_busy: "另一个预览正在进行，请稍后重试",
   invalid_preview_input: "请检查任务 ID、消息 ID 和测试文字",

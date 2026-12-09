@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from relay.contracts import TelegramGateway
 from relay.db import Database
+from relay.delete_sync import confirmed_tombstones
 from relay.domain import (
     AuditIssue,
     AuditReport,
@@ -129,6 +130,7 @@ class RelayReconciler:
             )
 
         target_messages = []
+        found: set[int] | None = None
         if task is not None and target_ids:
             try:
                 target_messages = await self.gateway.fetch_messages(task.target_chat_id, target_ids)
@@ -143,16 +145,19 @@ class RelayReconciler:
                 )
             else:
                 found = {message.message_id for message in target_messages}
-                missing = [item for item in target_ids if item not in found]
-                if missing:
-                    issues.append(
-                        AuditIssue(
-                            "TARGET_MESSAGES_MISSING",
-                            AuditStatus.FAILED,
-                            f"missing={missing}",
-                            batch.id,
-                        )
+        _, removed_targets = await confirmed_tombstones(self.database, batch.task_id, [batch.id])
+        metrics["intentionally_deleted_targets"] = len(set(target_ids) & removed_targets)
+        if found is not None:
+            missing = [i for i in target_ids if i not in found and i not in removed_targets]
+            if missing:
+                issues.append(
+                    AuditIssue(
+                        "TARGET_MESSAGES_MISSING",
+                        AuditStatus.FAILED,
+                        f"missing={missing}",
+                        batch.id,
                     )
+                )
 
         by_id = {message.message_id: message for message in target_messages}
         ordered_target = [by_id[item] for item in target_ids if item in by_id]
@@ -161,7 +166,13 @@ class RelayReconciler:
             if batch.delivered_payload is not None
             else row_to_batch(batch).messages
         )
-        if len(expected) == len(ordered_target):
+        # Validate remaining album members without pairing a survivor to a deleted sibling.
+        if len(expected) == len(target_ids):
+            expected = [
+                m for m, i in zip(expected, target_ids, strict=True) if i not in removed_targets
+            ]
+            ordered_target = [m for m in ordered_target if m.message_id not in removed_targets]
+        if expected and len(expected) == len(ordered_target):
             issues.extend(self._audit_custom_emoji(batch.id, expected, ordered_target, metrics))
             expected_media = [self._media_signature(message.media) for message in expected]
             actual_media = [self._media_signature(message.media) for message in ordered_target]
@@ -350,7 +361,6 @@ class RelayReconciler:
             if any(start <= item <= stop for start, stop in excluded_ranges)
         }
         missing_queue = sorted(set(source_ids) - set(queued_ids) - intentionally_excluded)
-        extra_queue = sorted(set(queued_ids) - set(source_ids)) if source_messages else []
         duplicate_source = self._duplicates(queued_ids)
         if missing_queue:
             issues.append(
@@ -358,14 +368,6 @@ class RelayReconciler:
                     "SOURCE_MESSAGES_NOT_QUEUED",
                     AuditStatus.FAILED,
                     f"missing={missing_queue[:100]}",
-                )
-            )
-        if extra_queue:
-            issues.append(
-                AuditIssue(
-                    "SOURCE_MESSAGES_NO_LONGER_VISIBLE",
-                    AuditStatus.WARNING,
-                    f"snapshot_preserved={extra_queue[:100]}",
                 )
             )
         if duplicate_source:
@@ -428,6 +430,7 @@ class RelayReconciler:
             )
 
         target_messages = []
+        found: set[int] | None = None
         if target_ids:
             try:
                 target_messages = await self.gateway.fetch_messages(task.target_chat_id, target_ids)
@@ -441,22 +444,43 @@ class RelayReconciler:
                 )
             else:
                 found = {message.message_id for message in target_messages}
-                missing_target = [item for item in target_ids if item not in found]
-                if missing_target:
-                    issues.append(
-                        AuditIssue(
-                            "TARGET_MESSAGES_MISSING",
-                            AuditStatus.FAILED,
-                            f"missing={missing_target[:100]}",
-                        )
+        removed_sources, removed_targets = await confirmed_tombstones(
+            self.database, task_id, [batch.id for batch in successful]
+        )
+        if found is not None:
+            missing_target = [i for i in target_ids if i not in found and i not in removed_targets]
+            if missing_target:
+                issues.append(
+                    AuditIssue(
+                        "TARGET_MESSAGES_MISSING",
+                        AuditStatus.FAILED,
+                        f"missing={missing_target[:100]}",
                     )
+                )
+        extra_queue = (
+            sorted(set(queued_ids) - set(source_ids) - removed_sources) if source_messages else []
+        )
+        if extra_queue:
+            issues.append(
+                AuditIssue(
+                    "SOURCE_MESSAGES_NO_LONGER_VISIBLE",
+                    AuditStatus.WARNING,
+                    f"snapshot_preserved={extra_queue[:100]}",
+                )
+            )
 
         source_groups: dict[int, list[int]] = {}
         for message in source_messages:
-            if message.grouped_id is not None and message.message_id not in intentionally_excluded:
+            if (
+                message.grouped_id is not None
+                and message.message_id not in intentionally_excluded
+                and message.message_id not in removed_sources
+            ):
                 source_groups.setdefault(message.grouped_id, []).append(message.message_id)
         queued_groups = {
-            int(batch.grouped_id): [int(item) for item in batch.member_message_ids]
+            int(batch.grouped_id): [
+                int(item) for item in batch.member_message_ids if item not in removed_sources
+            ]
             for batch in batches
             if batch.grouped_id is not None
         }
@@ -480,7 +504,14 @@ class RelayReconciler:
                 if batch.delivered_payload is not None
                 else row_to_batch(batch).messages
             )
-            if len(expected_messages) != len(current_found):
+            if len(expected_messages) == len(current_ids):
+                expected_messages = [
+                    m
+                    for m, i in zip(expected_messages, current_ids, strict=True)
+                    if i not in removed_targets
+                ]
+                current_found = [m for m in current_found if m.message_id not in removed_targets]
+            if not expected_messages or len(expected_messages) != len(current_found):
                 # The missing-ID issue above contains the concrete target IDs.
                 continue
             issues.extend(self._audit_custom_emoji(batch.id, expected_messages, current_found))
@@ -545,6 +576,7 @@ class RelayReconciler:
             "successful_batches": len(successful),
             "target_message_ids": len(target_ids),
             "target_messages_found": len(target_messages),
+            "intentionally_deleted_targets": len(set(target_ids) & removed_targets),
             "blocking_batches": len(blocking),
             "skipped_batches": len(skipped),
             "filtered_batches": len(filtered),

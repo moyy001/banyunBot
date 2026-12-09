@@ -141,6 +141,7 @@ class RelayTask(TimestampMixin, Base):
     discovered_highwater: Mapped[int | None] = mapped_column(Integer)
     delivery_cursor: Mapped[int | None] = mapped_column(Integer)
     last_delivery_succeeded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delete_sync_enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     blocked_batch_id: Mapped[int | None] = mapped_column(BIGINT_PK)
     high_water_message_id: Mapped[int | None] = mapped_column(Integer)
     latest_processed_message_id: Mapped[int | None] = mapped_column(Integer)
@@ -372,6 +373,24 @@ class RelayBatch(TimestampMixin, Base):
     audit_status: Mapped[AuditStatus | None] = mapped_column(enum_values(AuditStatus))
     audit_issues: Mapped[list[dict[str, object]] | None] = mapped_column(JSON)
     audited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RelayDeleteMapping(Base):
+    """Exact per-member receipt, bound to the original route and opt-in generation."""
+
+    __tablename__ = "relay_delete_mappings"
+    __table_args__ = (Index("ix_delete_mapping_batch", "batch_id"),)
+
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    source_chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    source_message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("relay_batches.id", ondelete="CASCADE"))
+    target_chat_id: Mapped[int] = mapped_column(BigInteger)
+    target_message_id: Mapped[int] = mapped_column(Integer)
+    enabled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    outcome: Mapped[str | None] = mapped_column(String(16))
 
 
 class RelayAuditRun(TimestampMixin, Base):

@@ -111,6 +111,17 @@ async function fixture(page = "channels", path = "/tasks/sources") {
       return Promise.resolve(this.snapshot);
     },
     async request(path, payload) {
+      if (path === "accounts") return { accounts: [], rotation_enabled: true };
+      if (path.startsWith("accounts/assignments?")) {
+        const id =
+          Number(new URLSearchParams(path.split("?")[1]).get("offset")) + 1;
+        return {
+          total: 11,
+          assignments: [{ task_id: id, accounts: [] }],
+          rotation_enabled: true
+        };
+      }
+      if (path === "accounts/assignments/refresh") return { ok: true };
       if (path === "management/targets")
         return { ready: true, targets: [{ id: "-10022", title: "接收 B" }] };
       if (path === "management/tasks") return { task_id: 77, paused: true };
@@ -162,6 +173,7 @@ async function fixture(page = "channels", path = "/tasks/sources") {
       env.overviewCalls++;
       return env.overviewRequest();
     };
+    export class RelayRequestError extends Error {}
     export const notifyError = error => env.errors.push(error);
     export const dateText = value => value || "";
     export const ElMessage = Object.fromEntries(
@@ -235,7 +247,9 @@ async function fixture(page = "channels", path = "/tasks/sources") {
       ? "welcome/index.vue"
       : page === "create"
         ? "relay/TaskCreate.vue"
-        : "relay/channels.vue";
+        : page === "accounts"
+          ? "relay/accounts.vue"
+          : "relay/channels.vue";
   const filename = new URL(`../src/views/${relative}`, import.meta.url);
   const sfc = parse(await readFile(filename, "utf8"), {
     filename: filename.pathname
@@ -735,6 +749,40 @@ test("live-only creation excludes invalid hidden history pacing and failure reta
     assert.equal(f.state.form.history.mode, "random_interval");
     assert.equal(f.state.form.history.min_delay_seconds, 10);
     assert.equal(f.state.dialog, true);
+  } finally {
+    f.close();
+  }
+});
+
+test("account list, assignment browsing and explicit per-task permission checks stay separate", async () => {
+  const f = await fixture("accounts", "/accounts/index");
+  try {
+    await tick();
+    assert.deepEqual(
+      f.context.calls.map(c => c.path),
+      ["accounts"]
+    );
+    f.context.navigate("/accounts/assignments", "update");
+    await tick();
+    assert.equal(f.state.assignments[0].task_id, 1);
+    f.state.page = 2;
+    await tick();
+    assert.equal(f.state.assignments[0].task_id, 11);
+    assert.deepEqual(
+      f.context.calls.map(c => c.path),
+      [
+        "accounts",
+        "accounts/assignments?offset=0&limit=10",
+        "accounts/assignments?offset=10&limit=10"
+      ]
+    );
+    assert.ok(f.context.calls.every(c => c.payload === undefined));
+    await f.state.checkPermissions(11);
+    assert.deepEqual(f.context.calls.slice(-2), [
+      { path: "accounts/assignments/refresh", payload: { task_id: 11 } },
+      { path: "accounts/assignments?offset=10&limit=10", payload: undefined }
+    ]);
+    assert.deepEqual(f.context.errors, []);
   } finally {
     f.close();
   }

@@ -33,7 +33,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Install system test tools
-        run: sudo apt-get update && sudo apt-get install -y shellcheck libzbar0
+        run: sudo apt-get update && sudo apt-get install -y shellcheck libzbar0 age
       - name: Install project
         run: |
           python -m pip install pip==26.2.1 setuptools==84.0.0 wheel==0.48.0

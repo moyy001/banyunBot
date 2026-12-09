@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from relay.contracts import TelegramGateway
 from relay.db import Database
+from relay.delete_sync import delete_guard
 from relay.domain import BatchStatus, RelayMode, TaskStatus
 from relay.models import AuditLog, HistoryFinalization, RelayBatch, RelayTask
 from relay.pacing import HistoryPacing
@@ -38,6 +39,7 @@ async def apply_task_configuration(
     history: HistoryPacing | None = None,
     live: HistoryPacing | None = None,
     expected_revision: int | None = None,
+    sync_deletions: bool | None = None,
 ) -> dict[str, object]:
     identity = (id(database), task_id)
     lock = _locks.setdefault(identity, asyncio.Lock())
@@ -92,7 +94,7 @@ async def apply_task_configuration(
                 cancel = getattr(supervisor, "cancel_history_finalizations", None)
                 if cancel is not None:
                     await cancel(task_id)
-        async with database.session() as session:
+        async with delete_guard(database, task_id), database.session() as session:
             stored = await session.get(RelayTask, task_id)
             if stored is None:
                 raise ValueError("任务不存在")
@@ -107,6 +109,9 @@ async def apply_task_configuration(
                 await session.refresh(stored)
                 raise ConfigurationConflict(stored.version)
             stored.version = revision + 1
+            previous_sync = stored.delete_sync_enabled_at is not None
+            if sync_deletions is not None and sync_deletions != previous_sync:
+                stored.delete_sync_enabled_at = datetime.now(UTC) if sync_deletions else None
             if history is not None:
                 stored.history_pacing_mode = history.mode
                 stored.history_speed_factor = history.speed_factor
@@ -126,8 +131,12 @@ async def apply_task_configuration(
                     action="task.configuration_applied",
                     object_type="relay_task",
                     object_id=str(task_id),
-                    before={"revision": revision},
-                    after={"revision": revision + 1, "mode": selected_mode.value},
+                    before={"revision": revision, "sync_deletions": previous_sync},
+                    after={
+                        "revision": revision + 1,
+                        "mode": selected_mode.value,
+                        "sync_deletions": stored.delete_sync_enabled_at is not None,
+                    },
                 )
             )
         reload_pending = False

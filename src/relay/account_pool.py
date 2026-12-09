@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import re
 import secrets
 import time
@@ -29,6 +28,7 @@ from telethon.sessions import StringSession
 
 from relay.contracts import ChatAccess, FloodWait, ResolvedChannel
 from relay.domain import MessageBatch, SourceMessage
+from relay.private_json import write_private_json
 from relay.telegram_gateway import TelethonGateway
 
 
@@ -94,15 +94,7 @@ class AccountStore:
         self._write_payload_sync(payload)
 
     def _write_payload_sync(self, payload: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        if os.name != "nt":
-            temporary.chmod(0o600)
-        temporary.replace(self.path)
+        write_private_json(self.path, payload, indent=2)
 
     async def upsert(self, account: TelegramAccountConfig) -> None:
         async with self._lock:
@@ -184,6 +176,8 @@ class MultiAccountGateway:
         self._connected = False
         self._live_callback: Callable[[SourceMessage], Awaitable[None]] | None = None
         self._listener_gateway: TelethonGateway | None = None
+        self._delete_callback: Callable[[int, list[int]], Awaitable[None]] | None = None
+        self._delete_gateway: TelethonGateway | None = None
         self._ready = asyncio.Event()
         if primary is not None:
             self._ready.set()
@@ -206,7 +200,20 @@ class MultiAccountGateway:
         self._live_callback = callback
         self._bind_reader()
 
+    def install_delete_handler(self, callback: Callable[[int, list[int]], Awaitable[None]]) -> None:
+        self._delete_callback = callback
+        self._bind_reader()
+
     def _bind_reader(self) -> None:
+        if self.primary and self._delete_callback and self.primary is not self._delete_gateway:
+            reader = self.primary
+
+            async def scoped(source: int, ids: list[int]) -> None:
+                if self.primary is reader and self._delete_callback is not None:
+                    await self._delete_callback(source, ids)
+
+            reader.install_delete_handler(scoped)
+            self._delete_gateway = reader
         if self.primary is not None and self._live_callback is not None:
             if self._listener_gateway is not self.primary:
                 self.primary.install_live_handler(self._live_callback)
@@ -417,6 +424,12 @@ class MultiAccountGateway:
                 "no account can read the source and send messages/media to the target"
             )
         return candidates
+
+    def cached_route_assignment(
+        self, source_chat_id: int, target_chat_id: int, *, task_id: int
+    ) -> RouteAssignment | None:
+        """Read the last snapshot, even if expired, without contacting Telegram."""
+        return self._assignments.get((task_id, source_chat_id, target_chat_id))
 
     async def route_assignment(
         self,

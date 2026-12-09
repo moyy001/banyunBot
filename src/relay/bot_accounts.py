@@ -11,6 +11,15 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from sqlalchemy import select
 
 from relay.account_pool import MultiAccountGateway, WebAccountLoginService
+from relay.bot_pages import (
+    BotEvent,
+    answer_event,
+    button,
+    edit_callback_message,
+    keyboard,
+    show_event,
+)
+from relay.contracts import TelegramGateway
 from relay.models import RelayTask
 
 ACCOUNT_STATUSES = {
@@ -41,6 +50,34 @@ def _markup(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
 def _short(value: object, length: int = 40) -> str:
     text = str(value or "")
     return text if len(text) <= length else text[: length - 1] + "…"
+
+
+async def premium_status_text(gateway: TelegramGateway) -> str:
+    if not getattr(gateway, "has_reader", True):
+        return "尚未登录搬运账号，请点击“登录账号”"
+    try:
+        if await gateway.account_is_premium():
+            return "已开通，可使用会员专属表情"
+        return "未开通，仅保证免费表情"
+    except Exception:
+        return "检测失败，请检查用户 Session"
+
+
+async def require_reader(gateway: TelegramGateway, event: BotEvent, *, answer: bool = True) -> bool:
+    if getattr(gateway, "has_reader", True):
+        return True
+    await show_event(
+        event,
+        "请先登录搬运账号，再开始、恢复、补搬或切换模式。\n"
+        "任务进度与待处理批次保留，仍可查看任务、暂停或修改内容规则。",
+        keyboard(
+            [button("🟢 登录搬运账号", "ref:login")],
+            [button("📋 查看任务", "home:tasks")],
+        ),
+    )
+    if answer:
+        await answer_event(event)
+    return False
 
 
 class BotAccountManager:
@@ -82,8 +119,6 @@ class BotAccountManager:
         elif isinstance(event, Message):
             await event.answer(text, reply_markup=buttons)
         else:
-            from relay.bot_ui import edit_callback_message
-
             await edit_callback_message(event, text, buttons)
 
     @staticmethod

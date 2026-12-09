@@ -51,6 +51,12 @@ async function save() {
         "切换搬运模式",
         { type: "warning" }
       );
+    if (payload.sync_deletions && !savedTask.value.sync_deletions)
+      await ElMessageBox.confirm(
+        "开启后，收到新实时帖的来源删除事件时，会尝试删除对应目标帖。删除后无法撤销。不会追删历史消息。确认开启？",
+        "开启跟随源帖删除",
+        { type: "warning" }
+      );
     const result = await request(
       `management/tasks/${taskId}/settings`,
       payload
@@ -139,6 +145,10 @@ async function save() {
               : '只监听开始后的新帖，不补搬历史帖子。'
         "
       />
+      <el-form-item label="跟随源帖删除">
+        <el-switch v-model="data.task.sync_deletions" />
+        <span class="ml-3">默认保留目标帖。开启后仅尽力跟随新实时帖；仅历史模式不生效。暂停、离线、尚未送达或无法确认对应关系时不追删。</span>
+      </el-form-item>
       <div class="pacing-stages">
         <el-card
           v-if="data.task.mode !== 'live_only'"
@@ -171,7 +181,7 @@ async function save() {
         class="mb-5"
         type="info"
         :closable="false"
-        title="间隔按批次计算，一组相册算一批，第一批不额外等待。去重和自定义表情保护始终开启；来源编辑和删除不进入同步链路。"
+        title="间隔按批次计算，一组相册算一批，第一批不额外等待。去重和自定义表情保护始终开启；来源后续编辑不同步。"
       />
       <el-button
         type="primary"

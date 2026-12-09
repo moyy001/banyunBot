@@ -183,6 +183,14 @@ class FakeAccountPool:
         self.enabled = True
         self.rotation_enabled = True
 
+        self.assignment_cache = {}
+        self.probed_tasks = []
+        self.cache_reads = []
+
+    def cached_route_assignment(self, source_chat_id, target_chat_id, *, task_id):
+        self.cache_reads.append(task_id)
+        return self.assignment_cache.get((task_id, source_chat_id, target_chat_id))
+
     async def public_accounts(self):
         return [
             {
@@ -219,13 +227,17 @@ class FakeAccountPool:
         task_id: int = 0,
         force: bool = False,
     ):
-        return SimpleNamespace(
+        self.probed_tasks.append(task_id)
+        result = SimpleNamespace(
+            expires_at=float("inf"),
             task_id=task_id,
             source_chat_id=source_chat_id,
             target_chat_id=target_chat_id,
             checked_at="2026-09-11T00:00:00+00:00",
             accounts=[],
         )
+        self.assignment_cache[(task_id, source_chat_id, target_chat_id)] = result
+        return result
 
 
 class FakeAccountLogin:
@@ -863,26 +875,101 @@ async def test_account_center_shows_health_and_validates_toggle(database) -> Non
 
 
 @pytest.mark.asyncio
-async def test_account_center_returns_and_refreshes_task_assignments(database) -> None:
+async def test_account_center_reads_only_current_page_cache_until_explicit_refresh(
+    database,
+) -> None:
     task = await create_task(database)
+    async with database.session() as session:
+        second = RelayTask(
+            source_chat_id=-1002,
+            target_chat_id=-2002,
+            source_title="S2",
+            target_title="T2",
+            start_message_id=1,
+            normalized_start_message_id=1,
+        )
+        session.add(second)
+        await session.flush()
+        second_id = second.id
     account_login = FakeAccountLogin()
+    pool = account_login.pool
     client = await client_for(database, account_login=account_login)
+    path = "/admin/api/accounts/assignments"
     try:
         await login(client)
-        response = await client.get("/admin/api/accounts")
-        payload = await response.json()
+        payload = await (await client.get("/admin/api/accounts")).json()
         assert payload["rotation_enabled"] is True
-        assert payload["assignments"][0]["task_id"] == task.id
-        assert payload["assignments"][0]["source"] == "来源频道"
+        assert "assignments" not in payload
+        assert pool.probed_tasks == pool.cache_reads == []
 
-        csrf = await csrf_token(client)
-        refreshed = await client.post(
-            "/admin/api/accounts/assignments/refresh",
-            headers={"X-Relay-CSRF": csrf},
-        )
-        assert refreshed.status == 200
-        assert (await refreshed.json())["assignments"][0]["target"] == "目标频道"
+        cached = await (await client.get(path + "?limit=1&offset=1")).json()
+        assert cached["total"] == 2 and cached["limit"] == cached["offset"] == 1
+        assert [row["task_id"] for row in cached["assignments"]] == [second_id]
+        assert cached["assignments"][0]["checked_at"] is None
+        assert cached["assignments"][0]["accounts"] == []
+        assert pool.cache_reads == [second_id] and pool.probed_tasks == []
+        for query in ("limit=51", "offset=-1", "limit=bad"):
+            assert (await client.get(path + "?" + query)).status == 400
+
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        for body in ({}, {"task_id": True}, {"task_id": -3}, {"task_id": "1"}):
+            assert (await client.post(path + "/refresh", json=body, headers=headers)).status == 400
+        assert (
+            await client.post(path + "/refresh", json={"task_id": 999}, headers=headers)
+        ).status == 404
+        assert (await client.post(path + "/refresh", json={"task_id": task.id})).status == 403
+        assert not pool.probed_tasks
+
+        refreshed = await client.post(path + "/refresh", json={"task_id": task.id}, headers=headers)
+        row = (await refreshed.json())["assignment"]
+        assert row["task_id"] == task.id and row["target"] == "目标频道"
+        assert row["checked_at"] and not row["stale"]
+        pool.assignment_cache[(task.id, task.source_chat_id, task.target_chat_id)].expires_at = 0
+        cached = await (await client.get(path + "?limit=1")).json()
+        assert cached["assignments"][0] == {**row, "stale": True}
+        assert pool.probed_tasks == [task.id]
     finally:
+        await client.close()
+
+
+async def test_account_refresh_does_not_queue_probes_or_block_cached_reads(database, monkeypatch):
+    task = await create_task(database)
+    login_service = FakeAccountLogin()
+    pool = login_service.pool
+    original_probe = pool.route_assignment
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_probe(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await original_probe(*args, **kwargs)
+
+    pool.route_assignment = slow_probe
+    client = await client_for(database, account_login=login_service)
+    path = "/admin/api/accounts/assignments"
+    first = None
+    try:
+        await login(client)
+        headers = {"X-Relay-CSRF": await csrf_token(client)}
+        body = {"task_id": task.id}
+        first = asyncio.create_task(client.post(path + "/refresh", json=body, headers=headers))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        assert (await client.post(path + "/refresh", json=body, headers=headers)).status == 409
+        assert (await (await client.get(path)).json())["assignments"][0]["checked_at"] is None
+        release.set()
+        assert (await first).status == 200
+
+        release.clear()
+        monkeypatch.setattr(admin_web_module, "ASSIGNMENT_REFRESH_TIMEOUT_SECONDS", 0.01)
+        timed_out = await client.post(path + "/refresh", json=body, headers=headers)
+        assert timed_out.status == 504
+        assert (await (await client.get(path)).json())["assignments"][0]["checked_at"]
+        release.set()
+        assert (await client.post(path + "/refresh", json=body, headers=headers)).status == 200
+    finally:
+        release.set()
+        if first is not None:
+            await first
         await client.close()
 
 

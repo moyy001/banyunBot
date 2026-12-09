@@ -6,7 +6,6 @@ import asyncio
 import base64
 import hashlib
 import json
-import os
 import re
 import unicodedata
 from collections.abc import Sequence
@@ -26,6 +25,7 @@ from relay.config import Settings
 from relay.db import Database
 from relay.domain import DetectionHit, MediaRef, MessageBatch, SourceMessage
 from relay.models import DetectorRule
+from relay.private_json import write_private_json
 from relay.snapshot_storage import save_cache_bytes, save_snapshot_bytes
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -101,12 +101,7 @@ def rule_options(detector: str, value: object) -> dict[str, object]:
 
 
 def _write_json(path: Path, value: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-    if os.name != "nt":
-        temporary.chmod(0o600)
-    temporary.replace(path)
+    write_private_json(path, value)
 
 
 async def _save_json(path: Path, value: object) -> None:

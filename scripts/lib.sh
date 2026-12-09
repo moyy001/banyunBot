@@ -46,3 +46,24 @@ wait_for_app() {
   return 1
 }
 
+# BACKUP_ENCRYPTED is read by callers after sourcing lib.sh.
+# shellcheck disable=SC2034
+# Host-side only: these settings are never sourced from the application's .env.
+configure_backup_encryption() {
+  BACKUP_ENCRYPTED=0
+  RECIPIENTS=${RELAY_BACKUP_RECIPIENTS_FILE-"$PROJECT_DIR/.local/backup-recipients"}
+  if [ "${RELAY_BACKUP_ENCRYPTION+x}" = x ] && [ "${RELAY_BACKUP_ENCRYPTION:-}" != age ]; then
+    printf '不支持 RELAY_BACKUP_ENCRYPTION 的设置；若启用加密请设为 age。\n' >&2
+    return 1
+  fi
+  if [ "${RELAY_BACKUP_ENCRYPTION+x}" = x ] || [ "${RELAY_BACKUP_RECIPIENTS_FILE+x}" = x ] ||
+     [ "${RELAY_BACKUP_IDENTITY_FILE+x}" = x ] || [ -e "$RECIPIENTS" ] || [ -L "$RECIPIENTS" ]; then
+    BACKUP_ENCRYPTED=1
+    command -v age >/dev/null 2>&1 || { printf '加密备份需要宿主机安装 age。\n' >&2; return 1; }
+    if [ ! -f "$RECIPIENTS" ] || [ ! -r "$RECIPIENTS" ] || [ ! -s "$RECIPIENTS" ] ||
+       ! age -R "$RECIPIENTS" </dev/null >/dev/null 2>&1; then
+      printf '请检查备份接收者公钥文件，必须提供 age 可读取的有效公钥；未改用明文。\n' >&2
+      return 1
+    fi
+  fi
+}

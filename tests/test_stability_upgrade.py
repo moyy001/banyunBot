@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -36,7 +37,8 @@ if args==['backup']:
     if scenario=='backup_failure': raise SystemExit(8)
     folder=root/'backups'/'final.backup'; folder.mkdir(parents=True,exist_ok=True)
     (folder/'FORMAT').write_text('synthetic test fixture')
-    Path(native(os.environ['RELAY_BACKUP_RECEIPT'])).write_text(str(folder)+'\n')
+    if 'RELAY_BACKUP_RECEIPT' in os.environ:
+        Path(native(os.environ['RELAY_BACKUP_RECEIPT'])).write_text(str(folder)+'\n')
     raise SystemExit(0)
 if args==['restore']:
     assert sys.stdin.readline().strip()=='RESTORE'
@@ -47,9 +49,22 @@ if args[0]=='compose':
     if cmd=='ps': print('fixture-container')
     elif cmd=='build' and scenario=='build_failure': raise SystemExit(7)
     elif cmd=='stop': (root/'app-state').write_text('stopped')
-    elif cmd=='up': (root/'app-state').write_text('running')
+    elif cmd=='up':
+        (root/'app-state').write_text('running')
+        if scenario=='up_failure': raise SystemExit(5)
+    elif cmd=='exec' and any('pg_restore' in arg for arg in args):
+        assert (root/'app-state').read_text()=='stopped'
+        assert sys.stdin.read()=='synthetic dump'
+        event('restore_database')
+    elif cmd=='run' and 'relay.backup_archive' in args:
+        action=args[-1]
+        assert (root/'app-state').read_text()==('running' if action=='validate' else 'stopped')
+        assert sys.stdin.read()=='synthetic volumes'
+        event(action+'_volumes')
     elif cmd=='run':
         assert (root/'app-state').read_text()=='stopped'
+        assert args[-1]=='pause-for-upgrade'
+        event('pause_tasks')
         if scenario=='pause_failure': raise SystemExit(6)
         print(json.dumps({'paused_task_ids':[1,2],'manual_resume_required':True}))
     raise SystemExit(0)
@@ -214,6 +229,91 @@ def test_cancelled_second_rollback_confirmation_leaves_running_service_untouched
     assert (root / "app-state").read_text() == "running"
     after = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
     assert before == after
+
+
+@pytest.mark.parametrize("full", [True, False], ids=["full-backup", "legacy-dump"])
+@pytest.mark.parametrize("pause_failure", [False, True], ids=["success", "pause-fails"])
+def test_restore_pauses_before_starting_and_fails_closed(deployment, full, pause_failure):
+    if full and not shutil.which("sha256sum"):
+        pytest.skip("requires sha256sum for full-backup verification")
+    root, env = deployment
+    source = Path(__file__).resolve().parents[1] / "scripts" / "restore.sh"
+    restore = root / "scripts" / "restore.sh"
+    restore.write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    if full:
+        backup = root / "test.backup"
+        backup.mkdir()
+        entries = {
+            "FORMAT": b"telegram-relay-full-v1\n",
+            "database.dump": b"synthetic dump",
+            "volumes.tar": b"synthetic volumes",
+        }
+        for name, content in entries.items():
+            (backup / name).write_bytes(content)
+        (backup / "SHA256SUMS").write_text(
+            "".join(
+                f"{hashlib.sha256(content).hexdigest()}  {name}\n"
+                for name, content in entries.items()
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+    else:
+        backup = root / "legacy.dump"
+        backup.write_bytes(b"synthetic dump")
+
+    result = subprocess.run(
+        [SHELL, restore.as_posix(), backup.as_posix()],
+        input="RESTORE\n",
+        env={**env, "FAKE_SCENARIO": "pause_failure" if pause_failure else "success"},
+        cwd=root,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=20,
+    )
+    events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
+    assert events.index("stop") < events.index("backup") < events.index("restore_database")
+    assert events.index("restore_database") < events.index("pause_tasks")
+    if full:
+        assert events.index("validate_volumes") < events.index("stop")
+        assert events.index("restore_database") < events.index("restore_volumes")
+        assert events.index("restore_volumes") < events.index("pause_tasks")
+    if pause_failure:
+        assert result.returncode != 0
+        assert "up" not in events and (root / "app-state").read_text() == "stopped"
+        assert "app 保持停止" in result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert events.count("up") == 1 and events.index("pause_tasks") < events.index("up")
+        assert (root / "app-state").read_text() == "running"
+        assert "手动继续" in result.stdout
+
+
+@pytest.mark.parametrize("scenario", ["up_failure", "health_failure"])
+def test_restore_stops_app_if_start_or_health_check_fails(deployment, scenario):
+    root, env = deployment
+    source = Path(__file__).resolve().parents[1] / "scripts" / "restore.sh"
+    restore = root / "scripts" / "restore.sh"
+    restore.write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    backup = root / "legacy.dump"
+    backup.write_bytes(b"synthetic dump")
+    result = subprocess.run(
+        [SHELL, restore.as_posix(), backup.as_posix()],
+        input="RESTORE\n",
+        env={**env, "FAKE_SCENARIO": scenario},
+        cwd=root,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=20,
+    )
+    events = [json.loads(line) for line in (root / "events.jsonl").read_text().splitlines()]
+    assert result.returncode != 0
+    assert events.index("pause_tasks") < events.index("up") < len(events) - 1
+    assert events[-1] == "stop"
+    assert (root / "app-state").read_text() == "stopped"
+    assert "恢复完成" not in result.stdout
 
 
 async def test_offline_upgrade_pause_preserves_progress_and_configuration(tmp_path):

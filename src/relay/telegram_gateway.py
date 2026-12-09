@@ -22,7 +22,7 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 from telethon.tl import types as tl_types
 from telethon.tl.custom import Message
-from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.channels import DeleteMessagesRequest, JoinChannelRequest
 from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
 from telethon.tl.types import PeerChannel
 
@@ -472,6 +472,37 @@ class TelethonGateway:
             return [int(item.id) for item in sent_list]
         except FloodWaitError as exc:
             raise FloodWait(exc.seconds) from exc
+
+    def install_delete_handler(self, callback: Callable[[int, list[int]], Awaitable[None]]) -> None:
+        # Unscoped UpdateDeleteMessages has account-wide IDs, not a safe chat identity.
+        @self.client.on(events.Raw(types=tl_types.UpdateDeleteChannelMessages))  # type: ignore[untyped-decorator]
+        async def on_deleted(update: tl_types.UpdateDeleteChannelMessages) -> None:
+            if type(update.channel_id) is int and update.channel_id > 0:
+                await callback(
+                    utils.get_peer_id(PeerChannel(update.channel_id)), list(update.messages)
+                )
+
+    async def delete_channel_messages(self, target: int, ids: list[int]) -> None:
+        # Do not use client.delete_messages: its non-channel variant accepts global IDs.
+        peer = await self.client.get_input_entity(target)
+        if not isinstance(peer, tl_types.InputPeerChannel) or utils.get_peer_id(peer) != target:
+            raise ValueError("target is not the exact bound channel")
+        if not ids or len(ids) > 100 or any(type(i) is not int or i <= 0 for i in ids):
+            raise ValueError("invalid target message IDs")
+        await self.client(
+            DeleteMessagesRequest(channel=utils.get_input_channel(peer), id=ids),
+            flood_sleep_threshold=0,
+        )
+        remaining = await self.client.get_messages(peer, ids=ids)
+        if (
+            not isinstance(remaining, list)
+            or len(remaining) != len(ids)
+            or any(
+                item is not None and not isinstance(item, tl_types.MessageEmpty)
+                for item in remaining
+            )
+        ):
+            raise RuntimeError("target deletion not confirmed by readback")
 
     def install_live_handler(self, callback: Callable[[SourceMessage], Awaitable[None]]) -> None:
         """Install one global NewMessage handler; the supervisor routes events by source chat id."""

@@ -13,6 +13,7 @@ from relay.authorization import reserve_delivery, settle_delivery
 from relay.content_policy import FilteredBatch, apply_content_policy, load_content_settings
 from relay.contracts import AmbiguousDeliveryError
 from relay.db import Database
+from relay.delivery_timing import DeliveryTimings
 from relay.domain import (
     AuditStatus,
     BatchPhase,
@@ -53,6 +54,7 @@ class PersistentTaskScheduler:
         notifier: BotNotifier | None = None,
         reconciler: RelayReconciler | None = None,
     ) -> None:
+        self.timings = DeliveryTimings()
         self.database = database
         self.processor = processor
         self.notifier = notifier
@@ -142,28 +144,29 @@ class PersistentTaskScheduler:
         if prepare_images:
             assert image_api is not None
             try:
-                image_job = asyncio.create_task(image_api.prepare_batch(content.batch))
-                stop_job = (
-                    asyncio.create_task(stop_event.wait()) if stop_event is not None else None
-                )
-                try:
-                    if stop_job is not None:
-                        await asyncio.wait(
-                            (image_job, stop_job), return_when=asyncio.FIRST_COMPLETED
-                        )
-                        if stop_event is not None and stop_event.is_set():
-                            image_job.cancel()
-                    delivery_batch = await image_job
-                finally:
-                    if not image_job.done():
-                        image_job.cancel()
-                    if stop_job is not None:
-                        stop_job.cancel()
-                    await asyncio.gather(
-                        image_job,
-                        *([stop_job] if stop_job is not None else []),
-                        return_exceptions=True,
+                with self.timings.measure(task_id, row_id, "image"):
+                    image_job = asyncio.create_task(image_api.prepare_batch(content.batch))
+                    stop_job = (
+                        asyncio.create_task(stop_event.wait()) if stop_event is not None else None
                     )
+                    try:
+                        if stop_job is not None:
+                            await asyncio.wait(
+                                (image_job, stop_job), return_when=asyncio.FIRST_COMPLETED
+                            )
+                            if stop_event is not None and stop_event.is_set():
+                                image_job.cancel()
+                        delivery_batch = await image_job
+                    finally:
+                        if not image_job.done():
+                            image_job.cancel()
+                        if stop_job is not None:
+                            stop_job.cancel()
+                        await asyncio.gather(
+                            image_job,
+                            *([stop_job] if stop_job is not None else []),
+                            return_exceptions=True,
+                        )
             except asyncio.CancelledError:
                 async with self.database.session() as session:
                     stored = await session.get(RelayBatch, row_id)
@@ -214,15 +217,16 @@ class PersistentTaskScheduler:
 
         try:
             kwargs = {"stop_event": stop_event} if stop_event is not None else {}
-            result = await self.processor.deliver(
-                task,
-                row_to_batch(row),
-                replacement_rules,
-                detector_rules,
-                durable_delivery=True,
-                prepared_batch=delivery_batch,
-                **kwargs,
-            )
+            with self.timings.measure(task_id, row_id, "processing", resume=prepare_images):
+                result = await self.processor.deliver(
+                    task,
+                    row_to_batch(row),
+                    replacement_rules,
+                    detector_rules,
+                    durable_delivery=True,
+                    prepared_batch=delivery_batch,
+                    **kwargs,
+                )
         except (AuthorizationDeliveryDenied, DeliveryPaused) as exc:
             async with self.database.session() as session:
                 stored = await session.get(RelayBatch, row_id)
@@ -293,7 +297,11 @@ class PersistentTaskScheduler:
             stored = await session.get(RelayBatch, row_id)
             if stored is not None:
                 await BatchQueueRepository(session).mark_success(
-                    stored, list(result), delivered_batch=delivery_batch
+                    stored,
+                    list(result),
+                    delivered_batch=delivery_batch,
+                    sent_to=task.target_chat_id,
+                    delete_epoch=task.delete_sync_enabled_at,
                 )
         report = None
         if stored is not None and self.reconciler is not None:

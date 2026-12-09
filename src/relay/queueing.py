@@ -7,12 +7,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from relay.authorization import settle_delivery
 from relay.contracts import TelegramGateway
+from relay.delete_sync import add_delete_receipts, aware
 from relay.domain import (
     BatchPhase,
     BatchStatus,
@@ -397,10 +398,17 @@ class BatchQueueRepository:
         return operation
 
     async def mark_success(
-        self, row: RelayBatch, target_ids: list[int], *, delivered_batch: MessageBatch | None = None
+        self,
+        row: RelayBatch,
+        target_ids: list[int],
+        *,
+        delivered_batch: MessageBatch | None = None,
+        sent_to: int | None = None,
+        delete_epoch: datetime | None = None,
     ) -> None:
         now = datetime.now(UTC)
         await settle_delivery(self.session, row.task_id, row.batch_key, success=True, now=now)
+        was_sending = row.status == BatchStatus.SENDING
         row.status = BatchStatus.SUCCESS
         row.target_message_ids = target_ids
         row.completed_at = now
@@ -411,11 +419,21 @@ class BatchQueueRepository:
         operation = await self.session.scalar(
             select(DeliveryOperation).where(DeliveryOperation.batch_id == row.id)
         )
+        started = operation is not None and operation.status == DeliveryOperationStatus.STARTED
         if operation is not None:
             operation.status = DeliveryOperationStatus.CONFIRMED
             operation.target_message_ids = target_ids
         task = await self.session.get(RelayTask, row.task_id)
         if task is not None:
+            if (
+                started
+                and was_sending
+                and sent_to == task.target_chat_id
+                and delete_epoch is not None
+                and task.delete_sync_enabled_at is not None
+                and aware(task.delete_sync_enabled_at) == aware(delete_epoch)
+            ):
+                await add_delete_receipts(self.session, task, row, delivered_batch, target_ids)
             if task.stats_day is None or task.stats_day.date() != now.date():
                 task.today_success_count = len(row.member_message_ids)
                 task.stats_day = now
@@ -514,11 +532,12 @@ class BatchQueueRepository:
             row.error_code = row.error_detail = None
             row.sending_started_at = None
             changed += 1
-        await self.session.flush()
-        if not await self.count_blocking(task_id):
-            await self.session.execute(
-                update(RelayTask).where(RelayTask.id == task_id).values(blocked_batch_id=None)
-            )
+        remaining = await self.count_blocking(task_id)
+        task = await self.session.get(RelayTask, task_id)
+        if task is not None:
+            task.failure_count = remaining
+            if not remaining:
+                task.blocked_batch_id = None
         return changed
 
     async def skip(
@@ -572,6 +591,8 @@ class BatchQueueRepository:
         return len(rows)
 
     async def count_blocking(self, task_id: int) -> int:
+        # Production sessions disable autoflush: include pending state transitions in this count.
+        await self.session.flush()
         return int(
             await self.session.scalar(
                 select(func.count())

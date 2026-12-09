@@ -16,7 +16,7 @@ from aiohttp import web
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.sql.elements import ColumnElement
 
-from relay.account_pool import WebAccountLoginService
+from relay.account_pool import RouteAssignment, WebAccountLoginService
 from relay.audit_labels import (
     audit_issue_payload,
     audit_scope_label,
@@ -50,6 +50,7 @@ Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 CSRF_KEY = web.RequestKey("relay_admin_csrf", str)
 FRONTEND_DIRECTORY = Path(__file__).parent / "static" / "app"
 OVERVIEW_PREMIUM_TIMEOUT_SECONDS = 1.0
+ASSIGNMENT_REFRESH_TIMEOUT_SECONDS = 20.0
 
 _TASK_LABELS = {
     "creating": "创建中",
@@ -192,6 +193,7 @@ def create_admin_app(
     overview_cache: tuple[float, dict[str, object]] | None = None
     preview_lock = asyncio.Lock()
     setup_lock = asyncio.Lock()
+    assignment_refresh_lock = asyncio.Lock()
     frontend_directory = FRONTEND_DIRECTORY
 
     def frontend_page(request: web.Request) -> web.Response | None:
@@ -362,35 +364,49 @@ def create_admin_app(
             content_type="text/html",
         )
 
-    async def account_assignments(*, force: bool = False) -> list[dict[str, object]]:
+    def assignment_row(task: RelayTask, assignment: RouteAssignment | None) -> dict[str, object]:
+        return {
+            "task_id": task.id,
+            "source": task.source_title or str(task.source_chat_id),
+            "target": task.target_title or str(task.target_chat_id),
+            "source_chat_id": task.source_chat_id,
+            "target_chat_id": task.target_chat_id,
+            "checked_at": assignment.checked_at if assignment else None,
+            "stale": bool(assignment and assignment.expires_at <= time.monotonic()),
+            "accounts": assignment.accounts if assignment else [],
+        }
+
+    async def account_assignments(request: web.Request) -> web.Response:
         if account_login is None:
-            return []
+            return web.json_response({"ok": False, "error": "account_manager_disabled"}, status=503)
+        try:
+            offset, limit = page_args(request.query)
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid_pagination"}, status=400)
         async with database.session() as session:
-            tasks = list(await session.scalars(select(RelayTask).order_by(RelayTask.id)))
-        semaphore = asyncio.Semaphore(4)
-
-        async def assigned(task: RelayTask) -> Any:
-            async with semaphore:
-                return await account_login.pool.route_assignment(
-                    task.source_chat_id,
-                    task.target_chat_id,
-                    task_id=task.id,
-                    force=force,
+            total = await session.scalar(select(func.count()).select_from(RelayTask)) or 0
+            tasks = await session.scalars(
+                select(RelayTask).order_by(RelayTask.id).offset(offset).limit(limit)
+            )
+            rows = [
+                assignment_row(
+                    task,
+                    account_login.pool.cached_route_assignment(
+                        task.source_chat_id, task.target_chat_id, task_id=task.id
+                    ),
                 )
-
-        assignments = await asyncio.gather(*(assigned(task) for task in tasks))
-        return [
+                for task in tasks
+            ]
+        return web.json_response(
             {
-                "task_id": task.id,
-                "source": task.source_title or str(task.source_chat_id),
-                "target": task.target_title or str(task.target_chat_id),
-                "source_chat_id": task.source_chat_id,
-                "target_chat_id": task.target_chat_id,
-                "checked_at": assignment.checked_at,
-                "accounts": assignment.accounts,
+                "ok": True,
+                "assignments": rows,
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "rotation_enabled": account_login.pool.rotation_enabled,
             }
-            for task, assignment in zip(tasks, assignments, strict=True)
-        ]
+        )
 
     async def accounts_list(_: web.Request) -> web.Response:
         if account_login is None:
@@ -400,7 +416,6 @@ def create_admin_app(
                 "ok": True,
                 "accounts": await account_login.pool.public_accounts(),
                 "rotation_enabled": account_login.pool.rotation_enabled,
-                "assignments": await account_assignments(),
             }
         )
 
@@ -413,10 +428,33 @@ def create_admin_app(
         await account_login.pool.set_rotation_enabled(payload["enabled"])
         return web.json_response({"ok": True, "enabled": payload["enabled"]})
 
-    async def refresh_account_assignments(_: web.Request) -> web.Response:
+    async def refresh_account_assignment(request: web.Request) -> web.Response:
         if account_login is None:
             return web.json_response({"ok": False, "error": "account_manager_disabled"}, status=503)
-        return web.json_response({"ok": True, "assignments": await account_assignments(force=True)})
+        try:
+            payload = await account_body(request)
+        except ValueError:
+            return web.json_response({"ok": False, "error": "invalid_task_id"}, status=400)
+        task_id = payload.get("task_id")
+        if type(task_id) is not int or not 1 <= task_id <= 2**63 - 1:
+            return web.json_response({"ok": False, "error": "invalid_task_id"}, status=400)
+        if assignment_refresh_lock.locked():
+            return web.json_response({"ok": False, "error": "assignment_refresh_busy"}, status=409)
+        async with assignment_refresh_lock:
+            async with database.session() as session:
+                task = await session.get(RelayTask, task_id)
+            if task is None:
+                return web.json_response({"ok": False, "error": "task_not_found"}, status=404)
+            try:
+                assignment = await asyncio.wait_for(
+                    account_login.pool.route_assignment(
+                        task.source_chat_id, task.target_chat_id, task_id=task.id, force=True
+                    ),
+                    timeout=ASSIGNMENT_REFRESH_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                return web.json_response({"ok": False, "error": "assignment_timeout"}, status=504)
+            return web.json_response({"ok": True, "assignment": assignment_row(task, assignment)})
 
     async def account_body(request: web.Request) -> dict[str, Any]:
         try:
@@ -757,7 +795,8 @@ def create_admin_app(
     app.router.add_get("/admin/accounts", accounts_page)
     app.router.add_get("/admin/api/accounts", accounts_list)
     app.router.add_post("/admin/api/accounts/rotation", account_rotation)
-    app.router.add_post("/admin/api/accounts/assignments/refresh", refresh_account_assignments)
+    app.router.add_get("/admin/api/accounts/assignments", account_assignments)
+    app.router.add_post("/admin/api/accounts/assignments/refresh", refresh_account_assignment)
     app.router.add_post("/admin/api/accounts/login/start", account_login_start)
     app.router.add_post("/admin/api/accounts/login/complete", account_login_complete)
     app.router.add_post("/admin/api/accounts/login/cancel", account_login_cancel)
@@ -777,7 +816,9 @@ def create_admin_app(
     from relay.channel_web import register_channel_routes
     from relay.content_admin import register_content_routes
     from relay.image_api_web import register_image_api_routes
+    from relay.latency_web import register_latency_routes
 
+    register_latency_routes(app, database, getattr(supervisor, "timings", None))
     register_content_routes(app, database, supervisor, bot_menu, action_locks, invalidate_overview)
     register_image_api_routes(
         app, getattr(getattr(supervisor, "processor", None), "image_api", None)
@@ -1087,18 +1128,20 @@ _ACCOUNTS_HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Telegram 账号与任务轮询</title><style>
 :root{color-scheme:dark;--bg:#090d14;--panel:#121a27;--line:#2b3749;--ink:#edf2fa;--muted:#93a0b4;--accent:#ff7657;--ok:#58d6af;--bad:#ff8ca1;--warn:#f3bd63}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:"Microsoft YaHei",sans-serif}.shell{display:grid;grid-template-columns:238px minmax(0,1fr);min-height:100vh}.side{background:#0d131d;border-right:1px solid var(--line);padding:26px 18px;position:sticky;top:0;height:100vh}.brand{font-size:20px;font-weight:900}.brand small{display:block;color:var(--accent);font-size:10px;letter-spacing:.18em;margin-bottom:7px}.nav{display:grid;gap:7px;margin-top:30px}.nav a{color:var(--muted);text-decoration:none;padding:11px 12px;border-radius:9px}.nav a:hover,.nav a.active{background:#192334;color:var(--ink)}.side-note{position:absolute;left:18px;right:18px;bottom:24px;border:1px solid var(--line);border-radius:12px;padding:12px;font-size:12px;color:var(--muted)}.wrap{width:100%;max-width:1180px;margin:auto;padding:30px 28px 48px}a{color:var(--accent)}h1{font-size:36px;margin-bottom:8px}.eyebrow{font-size:11px;letter-spacing:.16em;color:var(--accent);text-transform:uppercase}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:24px 0}.stat{border:1px solid var(--line);border-radius:14px;background:linear-gradient(145deg,#172131,var(--panel));padding:16px}.stat span{font-size:11px;color:var(--muted)}.stat b{display:block;font-size:28px;margin-top:7px}.grid{display:grid;grid-template-columns:minmax(300px,.8fr) minmax(420px,1.2fr);gap:18px}.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px}.wide{margin-top:18px}.headrow{display:flex;justify-content:space-between;align-items:center;gap:12px}.controls{display:flex;gap:8px;flex-wrap:wrap}.recommend-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:14px}.recommend{padding:15px;border:1px solid var(--line);border-radius:12px;background:#0d1420}.recommend b{display:block;margin-bottom:7px}.recommend p{margin:5px 0;color:var(--muted);font-size:12px;line-height:1.65}.recommend-note{margin:14px 0 0;padding:12px;border-left:3px solid var(--warn);background:#1b1b1a;color:var(--muted);font-size:12px;line-height:1.7}label{display:block;color:var(--muted);font-size:12px;margin:12px 0 5px}input{width:100%;padding:11px;border-radius:9px;border:1px solid var(--line);background:#0d1420;color:var(--ink)}button{padding:9px 12px;border:0;border-radius:9px;background:var(--accent);font-weight:800;cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}.submit{margin-top:14px}.secondary{background:#243044;color:var(--ink)}.account{padding:14px 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:14px}.account:last-child{border-bottom:0}.account small{line-height:1.75}.right{text-align:right;min-width:82px}.right button{margin-top:7px;font-size:11px}.assignment{padding:16px 0;border-bottom:1px solid var(--line)}.assignment:last-child{border-bottom:0}.route{font-weight:800;margin-bottom:10px}.chips{display:flex;gap:8px;flex-wrap:wrap}.chip{border:1px solid var(--line);padding:7px 9px;border-radius:9px;font-size:12px}.chip.ok{border-color:#2f806a}.chip.bad{border-color:#783848}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.muted{color:var(--muted)}#step2{display:none}@media(max-width:900px){.shell{grid-template-columns:1fr}.side{position:static;height:auto;display:flex;justify-content:space-between;align-items:center;padding:16px 20px}.nav{display:none}.side-note{position:static}.stats{grid-template-columns:repeat(2,1fr)}.recommend-grid{grid-template-columns:1fr}}@media(max-width:760px){.wrap{padding:22px 14px}.grid{grid-template-columns:1fr}.account{align-items:flex-start;flex-direction:column}.right{text-align:left}.headrow{align-items:flex-start;flex-direction:column}}
-</style></head><body><div class="shell"><aside class="side"><div><div class="brand"><small>TELEGRAM RELAY</small>Control Room</div><nav class="nav"><a href="/admin/">运行总览</a><a class="active" href="/admin/accounts">账号与轮询</a><a href="/admin/tools">配置与健康中心</a><a href="/admin/#tasks">搬运任务</a><a href="/admin/#audits">核对记录</a><a href="/admin/#events">系统事件</a></nav></div><div class="side-note">自动分配引擎<br><b class="ok">权限感知 · 已启用</b></div></aside><main class="wrap"><div class="eyebrow">Account orchestration</div><h1>账号与任务轮询</h1><p class="muted">账号加入来源和目标频道后，系统按任务检测权限并自动建立独立账号组。普通帖子在任务组内轮询；自定义表情只选择组内 Premium 账号。</p><section class="stats"><article class="stat"><span>已添加账号</span><b id="statsAccounts">—</b></article><article class="stat"><span>Premium 账号</span><b id="statsPremium">—</b></article><article class="stat"><span>搬运任务</span><b id="statsTasks">—</b></article><article class="stat"><span>可用分配关系</span><b id="statsEligible">—</b></article></section><section class="card"><div class="headrow"><div><h2>部署推荐</h2><p class="muted">按任务数、媒体量和自定义表情需求选择，先小规格上线，再根据 CPU、内存和 FloodWait 扩容账号或服务器。</p></div></div><div class="recommend-grid"><article class="recommend"><b>轻量 · 1–2 个任务</b><p>账号：2 个（1 主用 + 1 备用）</p><p>服务器：2 核 / 4 GB / 20 GB SSD</p><p>地区：香港、新加坡或日本</p></article><article class="recommend"><b>标准 · 3–10 个任务</b><p>账号：3–5 个，至少 2 个 Premium</p><p>服务器：4 核 / 8 GB / 40 GB SSD</p><p>地区：选择到 Telegram 延迟低且网络稳定的区域</p></article><article class="recommend"><b>高负载 · 10 个以上任务</b><p>账号：6 个以上，按实际限流继续增加</p><p>服务器：8 核 / 16 GB / 80 GB SSD</p><p>地区：优先稳定线路；媒体多时提高带宽和磁盘</p></article></div><p class="recommend-note"><b>账号要求：</b>参与某个任务轮询的账号都必须加入该任务的来源频道和目标频道，并具备目标发帖/媒体权限；搬运自定义表情的候选账号需要 Premium。账号手机号地区不必与服务器地区一致，但应避免频繁切换登录国家或 IP。</p></section><div class="grid wide"><section class="card"><h2>添加账号</h2><div id="step1"><label>账号名称</label><input id="label" maxlength="80" placeholder="例如：会员账号 1"><label>API ID</label><input id="apiId" inputmode="numeric"><label>API Hash</label><input id="apiHash" type="password" maxlength="32"><label>手机号（含国家区号）</label><input id="phone" placeholder="+8613800000000"><label>Premium 到期日（Telegram API 不提供，选填）</label><input id="premiumExpiry" type="date"><button class="submit" onclick="sendCode()">发送验证码</button></div><div id="step2"><label>Telegram 验证码</label><input id="code" inputmode="numeric" autocomplete="one-time-code"><label>两步验证密码（没有可留空）</label><input id="password" type="password" maxlength="256"><button class="submit" onclick="completeLogin()">完成登录</button></div><p id="message" class="muted"></p></section><section class="card"><div class="headrow"><h2>账号状态</h2><button id="rotation" class="secondary" onclick="toggleRotation()">读取中…</button></div><div id="accounts">正在读取…</div></section></div><section class="card wide"><div class="headrow"><div><h2>任务自动分配</h2><p class="muted">合格条件：能读取来源频道，同时能向目标频道发送消息和媒体。</p></div><div class="controls"><button class="secondary" onclick="refreshAssignments()">重新检测权限</button></div></div><div id="assignments">正在检测…</div></section></main></div><script>
+</style></head><body><div class="shell"><aside class="side"><div><div class="brand"><small>TELEGRAM RELAY</small>Control Room</div><nav class="nav"><a href="/admin/">运行总览</a><a class="active" href="/admin/accounts">账号与轮询</a><a href="/admin/tools">配置与健康中心</a><a href="/admin/#tasks">搬运任务</a><a href="/admin/#audits">核对记录</a><a href="/admin/#events">系统事件</a></nav></div><div class="side-note">自动分配引擎<br><b class="ok">权限感知 · 已启用</b></div></aside><main class="wrap"><div class="eyebrow">Account orchestration</div><h1>账号与任务轮询</h1><p class="muted">账号加入来源和目标频道后，系统按任务检测权限并自动建立独立账号组。普通帖子在任务组内轮询；自定义表情只选择组内 Premium 账号。</p><section class="stats"><article class="stat"><span>已添加账号</span><b id="statsAccounts">—</b></article><article class="stat"><span>Premium 账号</span><b id="statsPremium">—</b></article><article class="stat"><span>搬运任务</span><b id="statsTasks">—</b></article><article class="stat"><span>本页可用分配（含缓存）</span><b id="statsEligible">—</b></article></section><section class="card"><div class="headrow"><div><h2>部署推荐</h2><p class="muted">按任务数、媒体量和自定义表情需求选择，先小规格上线，再根据 CPU、内存和 FloodWait 扩容账号或服务器。</p></div></div><div class="recommend-grid"><article class="recommend"><b>轻量 · 1–2 个任务</b><p>账号：2 个（1 主用 + 1 备用）</p><p>服务器：2 核 / 4 GB / 20 GB SSD</p><p>地区：香港、新加坡或日本</p></article><article class="recommend"><b>标准 · 3–10 个任务</b><p>账号：3–5 个，至少 2 个 Premium</p><p>服务器：4 核 / 8 GB / 40 GB SSD</p><p>地区：选择到 Telegram 延迟低且网络稳定的区域</p></article><article class="recommend"><b>高负载 · 10 个以上任务</b><p>账号：6 个以上，按实际限流继续增加</p><p>服务器：8 核 / 16 GB / 80 GB SSD</p><p>地区：优先稳定线路；媒体多时提高带宽和磁盘</p></article></div><p class="recommend-note"><b>账号要求：</b>参与某个任务轮询的账号都必须加入该任务的来源频道和目标频道，并具备目标发帖/媒体权限；搬运自定义表情的候选账号需要 Premium。账号手机号地区不必与服务器地区一致，但应避免频繁切换登录国家或 IP。</p></section><div class="grid wide"><section class="card"><h2>添加账号</h2><div id="step1"><label>账号名称</label><input id="label" maxlength="80" placeholder="例如：会员账号 1"><label>API ID</label><input id="apiId" inputmode="numeric"><label>API Hash</label><input id="apiHash" type="password" maxlength="32"><label>手机号（含国家区号）</label><input id="phone" placeholder="+8613800000000"><label>Premium 到期日（Telegram API 不提供，选填）</label><input id="premiumExpiry" type="date"><button class="submit" onclick="sendCode()">发送验证码</button></div><div id="step2"><label>Telegram 验证码</label><input id="code" inputmode="numeric" autocomplete="one-time-code"><label>两步验证密码（没有可留空）</label><input id="password" type="password" maxlength="256"><button class="submit" onclick="completeLogin()">完成登录</button></div><p id="message" class="muted"></p></section><section class="card"><div class="headrow"><h2>账号状态</h2><button id="rotation" class="secondary" onclick="toggleRotation()">读取中…</button></div><div id="accounts">正在读取…</div></section></div><section class="card wide"><div class="headrow"><div><h2>任务自动分配</h2><p class="muted">合格条件：能读取来源频道，同时能向目标频道发送消息和媒体。</p></div><div class="controls"><button class="secondary" onclick="loadAssignments(0)">查看缓存</button><button id="assignPrev" class="secondary" disabled onclick="loadAssignments(assignOffset-10)">上一页</button><button id="assignNext" class="secondary" disabled onclick="loadAssignments(assignOffset+10)">下一页</button></div></div><div id="assignments">点击“查看缓存”浏览任务；仅手动检测单项时查询 Telegram。</div></section></main></div><script>
 const csrf='__CSRF__';let loginId='',rotationEnabled=true;const $=id=>document.getElementById(id);const esc=s=>String(s??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
 async function api(url,body={}){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Relay-CSRF':csrf},body:JSON.stringify(body)});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||`HTTP ${r.status}`);return d}
 const limit=v=>v===true?'受限':v===false?'正常':'未知';const status={online:'在线',restricted:'受限',frozen:'冻结',offline:'离线',disabled:'已停用',invalid_session:'登录失效',error:'检测失败'};const reason={source_unreadable:'来源不可读',target_messages_forbidden:'目标禁止发消息',target_media_forbidden:'目标禁止发媒体'};
 function renderAccounts(items){$('accounts').innerHTML=items.map(a=>`<div class="account"><span><b>${esc(a.label)}</b><br><small class="muted">${esc(a.phone_hint)} · 状态 ${esc(status[a.status]||a.status)} · Premium ${a.premium===true?'是':a.premium===false?'否':'未知'}${a.premium_expires_at?' · 到期 '+esc(a.premium_expires_at):''}${a.reader?' · 监听主号':''}<br>冻结 ${a.frozen?'是':'否'} · 收取 ${limit(a.receive_restricted)} · 发送 ${limit(a.send_restricted)}${a.restriction_reason?' · '+esc(a.restriction_reason):''}</small></span><span class="right ${a.connected?'ok':a.enabled?'bad':'muted'}">${a.connected?'已连接':a.enabled?'未连接':'已停用'}${a.id==='primary'||a.reader?'':`<br><button class="secondary" onclick="toggleAccount('${encodeURIComponent(a.id)}',${!a.enabled})">${a.enabled?'停用':'启用'}</button>`}</span></div>`).join('')||'暂无账号'}
-function renderAssignments(items){$('assignments').innerHTML=items.map(t=>{const eligible=t.accounts.filter(a=>a.eligible);return `<div class="assignment"><div class="route">任务 #${t.task_id}　${esc(t.source)} → ${esc(t.target)}　<span class="${eligible.length?'ok':'bad'}">${eligible.length} 个可用账号</span></div><div class="chips">${t.accounts.map(a=>`<span class="chip ${a.eligible?'ok':'bad'}"><b>${esc(a.label)}</b> · ${a.eligible?'已分配':'未分配'}${a.premium===true?' · Premium':''}${a.reason?' · '+esc(a.reason.split(',').map(x=>reason[x]||x).join('、')):''}</span>`).join('')||'<span class="muted">没有已连接账号</span>'}</div><small class="muted">检测时间 ${esc(t.checked_at)}</small></div>`}).join('')||'<span class="muted">暂无搬运任务；创建任务后会自动检测和分配。</span>'}
-async function load(){try{const r=await fetch('/admin/api/accounts',{cache:'no-store'});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||`HTTP ${r.status}`);rotationEnabled=d.rotation_enabled!==false;$('rotation').textContent=rotationEnabled?'轮询：已开启':'轮询：已关闭';const accounts=d.accounts||[],assignments=d.assignments||[];$('statsAccounts').textContent=accounts.length;$('statsPremium').textContent=accounts.filter(a=>a.premium===true).length;$('statsTasks').textContent=assignments.length;$('statsEligible').textContent=assignments.reduce((n,t)=>n+t.accounts.filter(a=>a.eligible).length,0);renderAccounts(accounts);renderAssignments(assignments)}catch(e){$('message').textContent='读取失败：'+e.message}}
+let assignOffset=0,assignSeq=0,checking=false;
+function renderAssignments(items){$('assignments').innerHTML=items.map(t=>{const eligible=t.accounts.filter(a=>a.eligible);return `<div class="assignment"><div class="route">任务 #${t.task_id}　${esc(t.source)} → ${esc(t.target)}　<span class="${eligible.length?'ok':'bad'}">${t.checked_at?eligible.length+' 个可用账号':'尚未检测'}</span></div><div class="chips">${t.accounts.map(a=>`<span class="chip ${a.eligible?'ok':'bad'}"><b>${esc(a.label)}</b> · ${a.eligible?'已分配':'未分配'}${a.premium===true?' · Premium':''}${a.reason?' · '+esc(a.reason.split(',').map(x=>reason[x]||x).join('、')):''}</span>`).join('')||''}</div><small class="muted">${t.checked_at?'最近检测 '+esc(t.checked_at)+(t.stale?'（已过期）':''):'无缓存'}</small> <button class="secondary" onclick="refreshAssignment(${t.task_id})">检测此任务</button></div>`}).join('')||'<span class="muted">暂无搬运任务；创建任务后会自动检测和分配。</span>'}
+async function load(){try{const r=await fetch('/admin/api/accounts',{cache:'no-store'});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||`HTTP ${r.status}`);rotationEnabled=d.rotation_enabled!==false;$('rotation').textContent=rotationEnabled?'轮询：已开启':'轮询：已关闭';const accounts=d.accounts||[];$('statsAccounts').textContent=accounts.length;$('statsPremium').textContent=accounts.filter(a=>a.premium===true).length;renderAccounts(accounts)}catch(e){$('message').textContent='读取失败：'+e.message}}
 async function toggleRotation(){try{await api('/admin/api/accounts/rotation',{enabled:!rotationEnabled});await load()}catch(e){$('message').textContent='设置失败：'+e.message}}
-async function refreshAssignments(){try{const d=await api('/admin/api/accounts/assignments/refresh');renderAssignments(d.assignments||[]);$('message').textContent='任务账号权限已重新检测。'}catch(e){$('message').textContent='检测失败：'+e.message}}
+async function loadAssignments(offset){const seq=++assignSeq;try{const r=await fetch('/admin/api/accounts/assignments?limit=10&offset='+offset,{cache:'no-store'});const d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error||`HTTP ${r.status}`);if(seq!==assignSeq)return;assignOffset=offset;renderAssignments(d.assignments);$('statsTasks').textContent=d.total;$('statsEligible').textContent=d.assignments.reduce((n,t)=>n+t.accounts.filter(a=>a.eligible).length,0);$('assignPrev').disabled=offset===0;$('assignNext').disabled=offset+10>=d.total}catch(e){$('message').textContent='读取失败：'+e.message}}
+async function refreshAssignment(id){if(checking)return;checking=true;try{await api('/admin/api/accounts/assignments/refresh',{task_id:id});await loadAssignments(assignOffset);$('message').textContent='任务 #'+id+' 权限已检测。'}catch(e){$('message').textContent='检测失败：'+e.message}finally{checking=false}}
 async function toggleAccount(id,enabled){try{await api('/admin/api/accounts/'+id+'/toggle',{enabled});await load()}catch(e){$('message').textContent='操作失败：'+e.message}}
 async function sendCode(){try{const d=await api('/admin/api/accounts/login/start',{label:$('label').value,api_id:$('apiId').value,api_hash:$('apiHash').value,phone:$('phone').value,premium_expires_at:$('premiumExpiry').value});loginId=d.login_id;$('step1').style.display='none';$('step2').style.display='block';$('message').textContent='验证码已发送到 Telegram。'}catch(e){$('message').textContent='发送失败：'+e.message}}
-async function completeLogin(){try{const d=await api('/admin/api/accounts/login/complete',{login_id:loginId,code:$('code').value,password:$('password').value});if(d.password_required){$('message').textContent='此账号需要填写两步验证密码。';return}$('message').textContent='账号登录成功，正在按任务自动检测权限。';$('password').value='';$('code').value='';$('step2').style.display='none';await load()}catch(e){$('message').textContent='登录失败：'+e.message}}
+async function completeLogin(){try{const d=await api('/admin/api/accounts/login/complete',{login_id:loginId,code:$('code').value,password:$('password').value});if(d.password_required){$('message').textContent='此账号需要填写两步验证密码。';return}$('message').textContent='账号登录成功，可在任务分配中手动检测权限。';$('password').value='';$('code').value='';$('step2').style.display='none';await load()}catch(e){$('message').textContent='登录失败：'+e.message}}
 load();setInterval(load,30000);
 </script></body></html>"""
 
@@ -1121,7 +1164,7 @@ _DASHBOARD_HTML = """<!doctype html>
 const csrf='__CSRF__';let snapshot=null;const $=id=>document.getElementById(id);const esc=s=>String(s??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));const fmt=t=>t?new Date(t).toLocaleString('zh-CN',{hour12:false}):'—';
 function toast(message,bad=false){const el=$('toast');el.textContent=message;el.className='toast show'+(bad?' bad':'');setTimeout(()=>el.className='toast',3200)}
 function badge(status,paused,label){const bad=['error','failed','ambiguous','unsupported'].includes(status);const ok=['running','completed'].includes(status)&&!paused;return `<span class="badge ${bad?'bad':ok?'ok':''}">${paused?'已暂停':esc(label||status)}</span>`}
-function renderTasks(){const q=$('search').value.trim().toLowerCase();const tasks=(snapshot?.tasks||[]).filter(t=>!q||`${t.id} ${t.source} ${t.target}`.toLowerCase().includes(q));$('taskGrid').innerHTML=tasks.map(t=>{const total=t.batches.total||0,success=t.batches.success||0,pct=total?Math.round(success*100/total):0;return `<article class="task"><div class="task-top"><div><h3>#${t.id} ${esc(t.source)}</h3><div class="route">→ ${esc(t.target)}</div></div>${badge(t.status,t.paused,t.status_label)}</div><div class="progress"><i style="width:${pct}%"></i></div><div class="facts"><div class="fact"><span>阶段</span><b>${esc(t.phase_label)}</b></div><div class="fact"><span>进度</span><b>${success}/${total}</b></div><div class="fact"><span>异常</span><b>${t.batches.failed}</b></div><div class="fact"><span>核对</span><b>${esc(t.audit?.status_label||'未核对')}</b></div><div class="fact"><span>自定义表情</span><b>保护开启</b></div></div><div class="actions"><button class="primary" data-id="${t.id}" data-action="audit">重新核对</button><button data-id="${t.id}" data-action="${t.paused?'resume':'pause'}">${t.paused?'恢复':'暂停'}</button><button data-id="${t.id}" data-action="retry">补搬失败</button></div></article>`}).join('')||'<div class="empty">没有匹配的任务</div>';document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>action(b.dataset.id,b.dataset.action,b))}
+function renderTasks(){const q=$('search').value.trim().toLowerCase();const tasks=(snapshot?.tasks||[]).filter(t=>!q||`${t.id} ${t.source} ${t.target}`.toLowerCase().includes(q));$('taskGrid').innerHTML=tasks.map(t=>{const total=t.batches.total||0,success=t.batches.success||0,pct=total?Math.round(success*100/total):0;return `<article class="task"><div class="task-top"><div><h3>#${t.id} ${esc(t.source)}</h3><div class="route">→ ${esc(t.target)}</div></div>${badge(t.status,t.paused,t.status_label)}</div><div class="progress"><i style="width:${pct}%"></i></div><div class="facts"><div class="fact"><span>阶段</span><b>${esc(t.phase_label)}</b></div><div class="fact"><span>进度</span><b>${success}/${total}</b></div><div class="fact"><span>异常</span><b>${t.batches.failed}</b></div><div class="fact"><span>核对</span><b>${esc(t.audit?.status_label||'未核对')}</b></div><div class="fact"><span>自定义表情</span><b>保护开启</b></div></div><div class="actions"><a href="/admin/tasks/${t.id}/latency">投递延迟</a><button class="primary" data-id="${t.id}" data-action="audit">重新核对</button><button data-id="${t.id}" data-action="${t.paused?'resume':'pause'}">${t.paused?'恢复':'暂停'}</button><button data-id="${t.id}" data-action="retry">补搬失败</button></div></article>`}).join('')||'<div class="empty">没有匹配的任务</div>';document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>action(b.dataset.id,b.dataset.action,b))}
 function renderList(id,items,kind){$(id).innerHTML=items.map(x=>kind==='audit'?`<div class="row"><b>#${x.task_id}</b><span class="badge ${x.status==='passed'?'ok':x.status==='failed'?'bad':''}">${esc(x.status_label)}</span><span>${esc(x.scope_label)} · ${x.checked_batches} 批 / ${x.checked_messages} 条 · ${x.issues} 个问题</span><span class="muted time">${fmt(x.completed_at)}</span></div>`:`<div class="row"><b>${x.task_id?'#'+x.task_id:'系统'}</b><span class="badge ${x.level==='ERROR'?'bad':''}">${esc(x.level)}</span><span>${esc(x.event)}</span><span class="muted time">${fmt(x.created_at)}</span></div>`).join('')||'<div class="empty">暂无记录</div>'}
 async function load(){try{const r=await fetch('/admin/api/overview',{cache:'no-store'});if(!r.ok)throw new Error(`HTTP ${r.status}`);snapshot=await r.json();$('mTasks').textContent=snapshot.summary.tasks;$('mActive').textContent=snapshot.summary.active;$('mSuccess').textContent=snapshot.summary.successful_batches;$('mFailed').textContent=snapshot.summary.failed_batches;$('mPremium').textContent=snapshot.summary.telegram_premium===true?'已开通':snapshot.summary.telegram_premium===false?'未开通':'未知';$('sync').textContent='最近同步 '+fmt(snapshot.generated_at)+' · 已加载 '+snapshot.summary.runtime_loaded+' 个运行实例';renderTasks();renderList('auditList',snapshot.audits,'audit');renderList('eventList',snapshot.logs,'log')}catch(e){toast('读取后台数据失败：'+e.message,true)}}
 async function action(id,name,button){const old=button.textContent;button.disabled=true;button.textContent='处理中…';try{const r=await fetch(`/admin/api/tasks/${id}/${name}`,{method:'POST',headers:{'X-Relay-CSRF':csrf}});const data=await r.json();if(!r.ok||!data.ok)throw new Error(data.error||`HTTP ${r.status}`);toast(name==='audit'?`任务 #${id} 核对完成：${data.audit.status_label}，${data.audit.issues} 个问题`:name==='retry'?`任务 #${id} 已请求补搬 ${data.retry_count} 条`:`任务 #${id} 操作成功`);await load()}catch(e){toast('操作失败：'+e.message,true)}finally{button.disabled=false;button.textContent=old}}

@@ -36,6 +36,9 @@ const tasks = computed(() => {
     ? [selected, ...items.filter(task => task.id !== selected.id)]
     : items;
 });
+function openLatency(id: number) {
+  window.open(`/admin/tasks/${id}/latency`, "_blank", "noopener,noreferrer");
+}
 function clearFocus() {
   const query = { ...route.query };
   delete query.task;
@@ -217,6 +220,8 @@ async function action(id: number, name: string) {
               ><el-button link :disabled="busy !== undefined">更多</el-button
               ><template #dropdown
                 ><el-dropdown-menu
+                  ><el-dropdown-item @click="openLatency(row.id)"
+                    >投递延迟</el-dropdown-item
                   ><el-dropdown-item @click="action(row.id, 'audit')"
                     >搬运核对</el-dropdown-item
                   ><el-dropdown-item
@@ -341,7 +346,9 @@ async function action(id: number, name: string) {
               >
               <template #dropdown
                 ><el-dropdown-menu>
-                  <el-dropdown-item @click="action(row.id, 'audit')"
+                  <el-dropdown-item @click="openLatency(row.id)"
+                    >投递延迟</el-dropdown-item
+                  ><el-dropdown-item @click="action(row.id, 'audit')"
                     >搬运核对</el-dropdown-item
                   >
                   <el-dropdown-item

@@ -720,7 +720,7 @@ cd /opt/telegram-channel-relay
 bash scripts/backup.sh
 ```
 
-默认写入 `backups/relay-时间戳-进程号.backup/`，这是一个目录，不是单个 `.backup` 文件，里面有：
+默认写入 `backups/relay-时间戳-进程号.backup/`，这是一个目录，不是单个 `.backup` 文件。**未配置加密时为明文**，里面有：
 
 | 文件 | 内容 |
 | --- | --- |
@@ -732,6 +732,28 @@ bash scripts/backup.sh
 需要复制整个目录。只复制数据库 dump 会漏掉登录账号、已缓存媒体和 Logo 模板。完整备份包含登录凭据，要保存在受控位置。
 
 备份会短暂停止原来运行的 app，结束后恢复它；原来停止的 app 不会因为备份被启动。数据库保持运行。自定义的外部账号、媒体或模板路径不在默认三个卷中时，应另行备份。
+
+#### 用 age 公钥加密备份（推荐）
+
+在独立保管密钥的机器和备份宿主机安装发行版提供的 `age`（Debian/Ubuntu 的包名为 `age`）。在保管密钥的机器上生成密钥对：
+
+```bash
+umask 077
+age-keygen -o relay-backup-identity.txt
+age-keygen -y relay-backup-identity.txt > relay-backup-recipients.txt
+```
+
+另存一份私钥到受控的离线位置并试验恢复。**只把公钥文件** `relay-backup-recipients.txt` 复制到备份宿主机，再从项目根执行：
+
+```bash
+install -d -m 700 .local
+install -m 600 /path/to/relay-backup-recipients.txt .local/backup-recipients
+RELAY_BACKUP_ENCRYPTION=age sh scripts/backup.sh
+```
+
+此后普通备份、升级及恢复前的回滚点都会自动使用 `.local/backup-recipients`；也可用宿主机环境变量 `RELAY_BACKUP_RECIPIENTS_FILE=/绝对路径/公钥文件` 指定其他位置。这些设置不从应用的 `.env` 读取。对不可接受明文的定时任务、手动备份或升级命令，**始终设置 `RELAY_BACKUP_ENCRYPTION=age`**，这样即使公钥文件误删也会在备份时失败，不会降级成明文。
+
+加密目录内只有格式标记 `FORMAT` 以及四个以 `.age` 结尾的文件（数据库、卷、配置、校验清单），要一起复制。公钥可备份但要防止被替换；私钥不能放在项目、`.env`、数据卷或备份目录，也不要粘贴到命令行或日志。加密仅保护新备份：以前的明文备份、生产卷和配置不会自动转换。脚本在宿主机 `TMPDIR`（默认 `/tmp`）下权限为 0700 的临时目录处理明文，请将其放在有足够空间的可信本地加密磁盘上；不要设到备份目的地或共享盘。正常退出会清理；宿主机崩溃后须检查可能残留的 `relay-backup.*` / `relay-restore.*`，仅在确认作业已停止后清理。
 
 ### 11.2 下载备份到自己的电脑
 
@@ -745,6 +767,8 @@ scp -r root@VPS_IP:/opt/telegram-channel-relay/backups/relay-实际时间戳-实
 
 ### 11.3 验证备份
 
+下面的校验命令适用于明文目录。对加密备份，在隔离测试宿主机按 11.4 设置公钥、私钥和匹配的应用镜像，运行恢复脚本；脚本先解密、校验文件归属同一快照并验证卷，再提示输入 `RESTORE`。只做校验时输入 `NO` 取消，不会停服务或写入数据库。只恢复来源可信的备份：公钥加密不证明是谁创建了备份。
+
 ```bash
 cd /opt/telegram-channel-relay/backups/relay-实际时间戳-实际进程号.backup
 sha256sum -c SHA256SUMS
@@ -756,6 +780,8 @@ sha256sum -c SHA256SUMS
 
 恢复会覆盖数据库及账号、媒体、模板卷。先确认目标备份、停机窗口、当前状态和目标频道中的已发帖子。
 
+加密备份还需要提前在恢复宿主机配置回滚备份用的公钥（见 11.1），并临时提供与原备份匹配的私钥文件。在运行下列恢复命令的同一个 shell 设置 `export RELAY_BACKUP_IDENTITY_FILE=/受控路径/relay-backup-identity.txt`，如果要使用 sudo 则在实际执行的环境设置这些变量。脚本不会覆盖现有 `.env`。迁移时如需人工核对配置，在受保护目录中运行 `(umask 077; age -d -i "$RELAY_BACKUP_IDENTITY_FILE" -o config.recovered.env /备份路径/config.env.age)`，不要在终端直接打印配置。恢复后移除临时提供的私钥与明文副本。
+
 ```bash
 cd /opt/telegram-channel-relay
 docker compose build app
@@ -763,7 +789,7 @@ docker compose up -d db
 bash scripts/restore.sh backups/relay-实际时间戳-实际进程号.backup
 ```
 
-脚本校验后要求输入 `RESTORE`，输入才会执行覆盖；否则取消。确认后会停 app、保存当前完整回滚点、恢复数据库和卷、启动 app 并等待健康。
+脚本校验后要求输入 `RESTORE`，输入才会执行覆盖；否则取消。确认后会停 app、保存当前完整回滚点、恢复数据库和卷。启动 app 前，脚本会暂停快照中原本会自动启动的任务；若暂停失败，app 保持停止。健康检查通过后，先核对目标频道中备份时间之后已发送的帖子，再手动继续任务。完整备份和旧 `.dump` 都适用。
 
 恢复脚本 **不会自动覆盖本机 `.env`**。备份的 `config.env` 用来人工核对；数据库密码必须匹配正在运行的 PostgreSQL。失败时 app 保持停止，应先修正或恢复回滚点，不从半恢复状态直接发帖。
 

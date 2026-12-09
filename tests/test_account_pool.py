@@ -137,7 +137,10 @@ async def test_accounts_are_automatically_assigned_per_task_permissions(tmp_path
     pool = MultiAccountGateway(primary, AccountStore(tmp_path / "accounts.json"))
     pool.gateways.extend([(config("1"), first), (config("2"), second)])
 
+    assert pool.cached_route_assignment(-100, -200, task_id=0) is None
     assignment = await pool.route_assignment(-100, -200)
+    assert pool.cached_route_assignment(-100, -200, task_id=0) is assignment
+    assert pool.cached_route_assignment(-100, -200, task_id=1) is None
     states = {str(item["account_id"]): item for item in assignment.accounts}
     assert states["1"]["eligible"] is True
     assert states["2"]["eligible"] is False
