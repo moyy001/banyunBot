@@ -191,6 +191,29 @@ class MultiAccountGateway:
     def has_reader(self) -> bool:
         return self.primary is not None
 
+    async def ops_reader_health(self) -> str:
+        """Probe only the selected reader; transport errors aren't session revocations."""
+        reader = self.primary
+        if reader is None:
+            return "missing"
+        if not reader.client.is_connected():
+            return "offline"
+        try:
+            async with asyncio.timeout(5):
+                me = await reader.client.get_me()
+        except Exception as exc:
+            name = type(exc).__name__
+            if name in {"AuthKeyUnregisteredError", "SessionRevokedError"}:
+                return "invalid_session"
+            if name in {"UserDeactivatedBanError", "UserDeactivatedError"}:
+                return "frozen"
+            return "unknown"
+        if self.primary is not reader:
+            return "unknown"
+        if me is None:
+            return "invalid_session"
+        return "frozen" if bool(getattr(me, "deleted", False)) else "online"
+
     async def wait_until_ready(self) -> None:
         await self._ready.wait()
 

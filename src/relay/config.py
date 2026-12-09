@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     snapshot_download_concurrency: int = Field(default=2, ge=1, le=16)
     snapshot_retention_days: int = Field(default=7, ge=1, le=3650)
     reconciliation_max_messages: int = Field(default=50_000, ge=100, le=1_000_000)
+    ops_alert_admin_id: int | None = None
+    ops_alert_queue_minutes: int = Field(default=15, ge=1, le=1440)
     default_notification_mode: str = "private"
     default_notification_channel_id: int | None = None
     admin_web_enabled: bool = False
@@ -76,7 +78,7 @@ class Settings(BaseSettings):
             int(part.strip()) for part in self.admin_user_ids_raw.split(",") if part.strip()
         )
 
-    @field_validator("default_notification_channel_id", mode="before")
+    @field_validator("default_notification_channel_id", "ops_alert_admin_id", mode="before")
     @classmethod
     def empty_channel_is_none(cls, value: object) -> object:
         return None if value == "" else value

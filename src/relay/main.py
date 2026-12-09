@@ -24,6 +24,7 @@ from relay.locks import LockRegistry
 from relay.logging import configure_logging
 from relay.maintenance import MaintenanceService
 from relay.notifier import BotNotifier
+from relay.ops_alerts import OpsAlerts
 from relay.processing import BatchProcessor
 from relay.rate_limit import AccountRateLimiter
 from relay.reconciliation import RelayReconciler
@@ -162,12 +163,20 @@ async def run() -> None:
     maintenance_task: asyncio.Task[None] | None = None
     polling_task: asyncio.Task[None] | None = None
     menu_task: asyncio.Task[None] | None = None
+    ops_alert_task: asyncio.Task[None] | None = None
+
+    async def send_ops_alert(recipient: int, text: str) -> None:
+        await bot.send_message(recipient, text, parse_mode=None)
+
     try:
         health.start()
         await database.acquire_instance_lock()
         await notifier.start()
         await account_pool.connect()
         await admin_web.start()
+        if settings.ops_alert_admin_id is not None:
+            alerts = OpsAlerts(database, settings, account_pool.ops_reader_health, send_ops_alert)
+            ops_alert_task = asyncio.create_task(alerts.run(), name="relay-ops-alerts")
         await bot_menu.synchronize(settings.admin_user_ids)
         menu_task = asyncio.create_task(bot_menu.run(), name="relay-bot-menu-sync")
         polling_task = asyncio.create_task(
@@ -202,6 +211,9 @@ async def run() -> None:
         await guarded(asyncio.Future(), health.components)
     finally:
         await health.close()
+        if ops_alert_task is not None:
+            ops_alert_task.cancel()
+            await asyncio.gather(ops_alert_task, return_exceptions=True)
         if menu_task is not None:
             menu_task.cancel()
             await asyncio.gather(menu_task, return_exceptions=True)
