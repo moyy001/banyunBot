@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -514,11 +514,12 @@ class BatchQueueRepository:
             row.error_code = row.error_detail = None
             row.sending_started_at = None
             changed += 1
-        await self.session.flush()
-        if not await self.count_blocking(task_id):
-            await self.session.execute(
-                update(RelayTask).where(RelayTask.id == task_id).values(blocked_batch_id=None)
-            )
+        remaining = await self.count_blocking(task_id)
+        task = await self.session.get(RelayTask, task_id)
+        if task is not None:
+            task.failure_count = remaining
+            if not remaining:
+                task.blocked_batch_id = None
         return changed
 
     async def skip(
@@ -572,6 +573,8 @@ class BatchQueueRepository:
         return len(rows)
 
     async def count_blocking(self, task_id: int) -> int:
+        # Production sessions disable autoflush. Count pending state transitions too.
+        await self.session.flush()
         return int(
             await self.session.scalar(
                 select(func.count())
