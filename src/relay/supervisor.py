@@ -690,21 +690,9 @@ class RelaySupervisor:
             task = await session.get(RelayTask, runtime.task.id)
             if task is None:
                 return
-            if (
-                task.latest_processed_message_id is None
-                and task.normalized_start_message_id <= boundary
-            ):
-                session.add(
-                    AuditLog(
-                        admin_user_id=0,
-                        action="relay.live_only_boundary",
-                        object_type="relay_task",
-                        object_id=str(task.id),
-                        after={
-                            "excluded_start": task.normalized_start_message_id,
-                            "excluded_end": boundary,
-                        },
-                    )
+            if task.latest_processed_message_id is None:
+                await TaskRepository(session).record_source_exclusion(
+                    task.id, task.normalized_start_message_id, boundary
                 )
             task.normalized_end_message_id = boundary
             skipped_ids = set(

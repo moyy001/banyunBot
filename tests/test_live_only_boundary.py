@@ -18,7 +18,7 @@ from relay.domain import (
     TaskStatus,
 )
 from relay.locks import LockRegistry
-from relay.models import AuditLog, Base, RelayBatch, RelayTask
+from relay.models import AuditLog, Base, RelayBatch, RelaySourceExclusion, RelayTask
 from relay.queueing import BatchQueueRepository
 from relay.supervisor import RelaySupervisor, RuntimeMode, TaskRuntime
 from relay.task_settings import change_relay_mode
@@ -352,6 +352,7 @@ async def test_initial_live_only_exclusion_is_durable_and_not_repeated_on_restar
         )
         assert len(logs) == 1
         assert logs[0].after == {"excluded_start": 1, "excluded_end": 135}
+        assert await session.get(RelaySourceExclusion, (task.id, 1, 135)) is not None
 
 
 async def test_mode_exclusion_keeps_zero_cursor_valid(database, tmp_path):
@@ -367,6 +368,7 @@ async def test_mode_exclusion_keeps_zero_cursor_valid(database, tmp_path):
             select(AuditLog).where(AuditLog.action == "relay.live_only_boundary")
         )
         assert log.after == {"excluded_start": 1, "excluded_end": 135}
+        assert await session.get(RelaySourceExclusion, (task.id, 1, 135)) is not None
 
 
 async def test_pause_resume_audit_events_only_record_real_state_transitions(database, tmp_path):

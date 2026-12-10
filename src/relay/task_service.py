@@ -138,6 +138,10 @@ class TaskApplicationService:
         )
         self.session.add(task)
         await self.session.flush()
+        if draft.relay_mode is RelayMode.LIVE_ONLY:
+            await self.tasks.record_source_exclusion(
+                task.id, draft.normalized_start_message_id, draft.normalized_end_message_id
+            )
         self.session.add(TaskOwnership(task_id=task.id, user_id=admin_user_id))
         task_notification = NotificationSetting(task_id=task.id, private_user_id=admin_user_id)
         self.session.add(task_notification)

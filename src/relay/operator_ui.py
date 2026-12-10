@@ -10,7 +10,7 @@ OPERATOR_HTML = """<!doctype html>
 </main></div><script>
 const csrf='__CSRF__', $=id=>document.getElementById(id), esc=s=>String(s??'—').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c])), fmt=s=>s?new Date(s).toLocaleString('zh-CN',{hour12:false}):'尚无';
 let active='setup',setupOffset=0,healthOffset=0,setupMore=false,healthMore=false,setupBusy=false,healthBusy=false;
-const labels={passed:'通过',failed:'未通过',warning:'注意',unknown:'未确认',fresh:'正常',stale:'心跳过期',missing:'尚无心跳',waiting_account:'等待账号登录',low:'余量不足',ok:'正常'};
+const labels={passed:'通过',failed:'未通过',warning:'注意',unknown:'未确认',fresh:'正常',stale:'心跳过期',missing:'尚无心跳',waiting_account:'等待账号登录',reader_unavailable:'主读取账号不可用',degraded:'搬运服务未就绪',low:'余量不足',ok:'正常'};
 function say(s,bad=false){$('message').textContent=s;$('message').style.color=bad?'var(--bad)':'var(--muted)'}
 const errors={setup_busy:'配置检测正在进行，请稍后重试',preview_busy:'另一个预览正在进行，请稍后重试',invalid_preview_input:'请核对任务 ID、消息 ID 和输入长度（最多 8192 UTF-16 单位）',invalid_rule_or_entity:'规则或表情实体校验失败，请检查正则、长度与规则内容',task_not_found:'任务不存在，请核对任务 ID',source_message_not_found:'来源帖子不存在或不可读取',source_read_timeout:'读取来源帖子超时，请检查主账号和网络',preview_failed:'预览失败，请查看服务器日志',invalid_pagination:'分页参数不正确'};
 async function api(url,body){const r=await fetch(url,body===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json','X-Relay-CSRF':csrf},body:JSON.stringify(body)});if(r.status===401){location.href='/admin/login';throw new Error('登录已过期')}const d=await r.json();if(!r.ok||!d.ok)throw new Error(errors[d.error]||d.detail||d.error||'请求失败');return d}

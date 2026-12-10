@@ -184,6 +184,7 @@ class MultiAccountGateway:
         self._connected = False
         self._live_callback: Callable[[SourceMessage], Awaitable[None]] | None = None
         self._listener_gateway: TelethonGateway | None = None
+        self._healthy_reader: TelethonGateway | None = None
         self._ready = asyncio.Event()
         if primary is not None:
             self._ready.set()
@@ -196,6 +197,33 @@ class MultiAccountGateway:
     @property
     def has_reader(self) -> bool:
         return self.primary is not None
+
+    @property
+    def reader_ready(self) -> bool:
+        reader = self.primary
+        return (
+            reader is not None and reader is self._healthy_reader and reader.client.is_connected()
+        )
+
+    async def check_reader_readiness(self) -> None:
+        reader = self.primary
+        if reader is None:
+            self._healthy_reader = None
+            return
+        try:
+            async with asyncio.timeout(5):
+                health = await self._health(reader)
+        except TimeoutError:
+            healthy = False
+        else:
+            healthy = health["status"] == "online"
+        if self.primary is reader:
+            self._healthy_reader = reader if healthy else None
+
+    async def monitor_reader_readiness(self) -> None:
+        while True:
+            await asyncio.sleep(30)
+            await self.check_reader_readiness()
 
     async def wait_until_ready(self) -> None:
         await self._ready.wait()
@@ -565,6 +593,8 @@ class MultiAccountGateway:
             if not gateway.client.is_connected():
                 return MultiAccountGateway._offline_health(True)
             me = await gateway.client.get_me()
+            if me is None:
+                return {**MultiAccountGateway._offline_health(True), "status": "invalid_session"}
             frozen = bool(getattr(me, "deleted", False))
             restricted = bool(getattr(me, "restricted", False))
             reasons = getattr(me, "restriction_reason", None) or []

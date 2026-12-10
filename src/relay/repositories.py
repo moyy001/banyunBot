@@ -4,10 +4,12 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from relay.domain import ItemStatus, MessageBatch, TaskStatus
-from relay.models import ProcessingItem, RelayTask, RunLog
+from relay.models import AuditLog, ProcessingItem, RelaySourceExclusion, RelayTask, RunLog
 
 
 def affected_rows(result: object) -> int:
@@ -21,6 +23,30 @@ class TaskRepository:
 
     async def get(self, task_id: int) -> RelayTask | None:
         return await self.session.get(RelayTask, task_id)
+
+    async def record_source_exclusion(self, task_id: int, first: int, last: int) -> None:
+        if first > last:
+            return
+        statement = (
+            pg_insert(RelaySourceExclusion)
+            if self.session.get_bind().dialect.name == "postgresql"
+            else sqlite_insert(RelaySourceExclusion)
+        )
+        inserted = await self.session.scalar(
+            statement.values(task_id=task_id, first_message_id=first, last_message_id=last)
+            .on_conflict_do_nothing()
+            .returning(RelaySourceExclusion.task_id)
+        )
+        if inserted is not None:
+            self.session.add(
+                AuditLog(
+                    admin_user_id=0,
+                    action="relay.live_only_boundary",
+                    object_type="relay_task",
+                    object_id=str(task_id),
+                    after={"excluded_start": first, "excluded_end": last},
+                )
+            )
 
     async def list_active(self) -> list[RelayTask]:
         result = await self.session.scalars(

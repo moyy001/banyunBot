@@ -266,6 +266,13 @@ async def health_payload(
                     "version": process.get("version"),
                 }
             )
+            if process["live"] and process.get("state") == "degraded":
+                checks = process.get("readiness_checks", {})
+                heartbeat["status"] = (
+                    "reader_unavailable"
+                    if isinstance(checks, dict) and checks.get("reader") is False
+                    else "degraded"
+                )
         if gateway is not None and getattr(gateway, "has_reader", None) is False:
             if process.get("live") or process.get("state") == "heartbeat_missing_or_invalid":
                 heartbeat["status"] = "waiting_account"
