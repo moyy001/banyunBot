@@ -27,7 +27,14 @@ def application(monkeypatch, tmp_path):
     async def forever(*args, **kwargs):
         await asyncio.Event().wait()
 
-    pool = SimpleNamespace(has_reader=False, connect=AsyncMock(), disconnect=AsyncMock())
+    pool = SimpleNamespace(
+        has_reader=False,
+        reader_ready=True,
+        connect=AsyncMock(),
+        disconnect=AsyncMock(),
+        check_reader_readiness=AsyncMock(),
+        monitor_reader_readiness=forever,
+    )
 
     async def wait_reader():
         await reader.wait()
@@ -79,6 +86,7 @@ def application(monkeypatch, tmp_path):
     return SimpleNamespace(
         settings=settings,
         reader=reader,
+        pool=pool,
         crash=crash,
         admin=admin,
         supervisor=supervisor,
@@ -111,6 +119,13 @@ async def test_real_entry_control_flow_waits_for_reader_then_becomes_ready(appli
         ready = await wait_state(app, job, "ready")
         assert ready["ready"] and ready["live"]
         app.supervisor.start.assert_awaited_once()
+        app.pool.check_reader_readiness.assert_awaited_once()
+        app.pool.reader_ready = False
+        degraded = await wait_state(app, job, "degraded")
+        assert degraded["live"] and not degraded["ready"]
+        assert degraded["readiness_checks"]["reader"] is False
+        app.pool.reader_ready = True
+        assert (await wait_state(app, job, "ready"))["ready"]
         app.crash.set()
         with pytest.raises(RuntimeError, match="critical component exited"):
             await asyncio.wait_for(job, 1)

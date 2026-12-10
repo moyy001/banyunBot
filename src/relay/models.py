@@ -161,6 +161,22 @@ class RelayTask(TimestampMixin, Base):
     )
 
 
+class RelaySourceExclusion(Base):
+    __tablename__ = "relay_source_exclusions"
+    __table_args__ = (
+        CheckConstraint(
+            "first_message_id > 0 AND first_message_id <= last_message_id",
+            name="ck_relay_source_exclusion_range",
+        ),
+    )
+
+    task_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("relay_tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    first_message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    last_message_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+
 class TextRule(TimestampMixin, Base):
     __tablename__ = "text_rules"
     __table_args__ = (

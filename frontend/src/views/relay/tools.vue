@@ -86,6 +86,8 @@ const labels: Record<string, string> = {
   stale: "心跳过期",
   missing: "尚无心跳",
   waiting_account: "等待账号登录",
+  reader_unavailable: "主读取账号不可用",
+  degraded: "搬运服务未就绪",
   low: "余量不足",
   ok: "正常"
 };
@@ -367,7 +369,13 @@ onUnmounted(() => clearInterval(timer));
           </template>
           <el-alert
             :title="`维护心跳：${labels[health?.heartbeat.status] || '尚未检查'}`"
-            :type="health?.heartbeat.status === 'fresh' ? 'success' : 'info'"
+            :type="
+              health?.heartbeat.status === 'fresh'
+                ? 'success'
+                : ['reader_unavailable', 'degraded'].includes(health?.heartbeat.status ?? '')
+                  ? 'warning'
+                  : 'info'
+            "
             :closable="false"
             class="mb-3"
           />

@@ -1121,6 +1121,34 @@ async def test_operator_page_and_apis_require_authentication(database) -> None:
 
 
 @pytest.mark.asyncio
+async def test_operations_health_surfaces_unavailable_reader(database, tmp_path) -> None:
+    from relay.runtime_health import RuntimeHealth
+
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="123456:TEST_TOKEN",
+        database_url="sqlite+aiosqlite://",
+        health_file=tmp_path / "health",
+        media_snapshot_dir=tmp_path / "snapshots",
+    )
+    reporter = RuntimeHealth(settings.health_file)
+    reporter.state = "ready"
+    reporter.readiness_checks["reader"] = lambda: False
+    reporter.publish()
+
+    client = await client_for(database, settings=settings)
+    try:
+        await login(client)
+        response = await client.get("/admin/api/operations/health")
+        assert response.status == 200
+        heartbeat = (await response.json())["heartbeat"]
+        assert heartbeat["status"] == "reader_unavailable"
+        assert heartbeat["live"] and not heartbeat["ready"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_health_counts_scheduled_head_and_pagination(database) -> None:
     task = await create_task(database)
     now = datetime.now(UTC)

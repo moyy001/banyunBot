@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from relay.account_pool import AccountStore, MultiAccountGateway
 from relay.contracts import FloodWait
 from relay.detectors import DetectionPipeline
 from relay.domain import MessageBatch, RelayMode, SourceMessage, TaskStatus
@@ -113,6 +114,36 @@ def test_failed_readiness_does_not_pretend_process_is_dead(tmp_path):
     reporter.readiness_checks["maintenance"] = lambda: False
     value = reporter.snapshot()
     assert value["live"] and not value["ready"] and value["state"] == "degraded"
+
+
+async def test_health_detects_reader_disconnect_and_revocation_then_recovers(tmp_path):
+    account = SimpleNamespace(deleted=False, restricted=False)
+    client = SimpleNamespace(is_connected=lambda: True, get_me=AsyncMock(return_value=account))
+    reader = SimpleNamespace(client=client)
+    other_client = SimpleNamespace(get_me=AsyncMock(return_value=account))
+    pool = MultiAccountGateway(reader, AccountStore(tmp_path / "accounts.json"))
+    pool.gateways.append((None, SimpleNamespace(client=other_client)))
+    reporter = RuntimeHealth(tmp_path / "healthy")
+    reporter.state = "ready"
+    reporter.readiness_checks["reader"] = lambda: pool.reader_ready
+
+    await pool.check_reader_readiness()
+    assert reporter.snapshot()["ready"] is True
+
+    client.is_connected = lambda: False
+    assert reporter.snapshot()["ready"] is False
+    client.is_connected = lambda: True
+    client.get_me.return_value = None
+    await pool.check_reader_readiness()
+    reporter.publish()
+    degraded = read_health(reporter.path, 90)
+    assert degraded["live"] and not degraded["ready"] and degraded["state"] == "degraded"
+    assert degraded["readiness_checks"]["reader"] is False
+    other_client.get_me.assert_not_awaited()
+
+    client.get_me.return_value = account
+    await pool.check_reader_readiness()
+    assert reporter.snapshot()["ready"] is True
 
 
 async def test_exited_critical_task_is_not_reported_live(tmp_path):

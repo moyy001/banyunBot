@@ -13,6 +13,7 @@ from relay.db import Database
 from relay.domain import BatchStatus, RelayMode, TaskStatus
 from relay.models import AuditLog, HistoryFinalization, RelayBatch, RelayTask
 from relay.pacing import HistoryPacing
+from relay.repositories import TaskRepository
 from relay.supervisor import RelaySupervisor
 
 _locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
@@ -205,16 +206,7 @@ async def _apply_mode(
         excluded_start = (
             previous_cursor + 1 if previous_cursor is not None else task.normalized_start_message_id
         )
-        if excluded_start <= boundary:
-            session.add(
-                AuditLog(
-                    admin_user_id=0,
-                    action="relay.live_only_boundary",
-                    object_type="relay_task",
-                    object_id=str(task.id),
-                    after={"excluded_start": excluded_start, "excluded_end": boundary},
-                )
-            )
+        await TaskRepository(session).record_source_exclusion(task.id, excluded_start, boundary)
         await session.execute(
             update(RelayBatch)
             .where(

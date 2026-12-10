@@ -20,7 +20,7 @@ from relay.domain import (
     BatchStatus,
     SourceMessage,
 )
-from relay.models import AuditLog, RelayAuditRun, RelayBatch, RelayTask
+from relay.models import AuditLog, RelayAuditRun, RelayBatch, RelaySourceExclusion, RelayTask
 from relay.queueing import deserialize_message, row_to_batch
 from relay.rules import custom_emoji_signature
 
@@ -287,22 +287,17 @@ class RelayReconciler:
                     .limit(self.max_messages + 1)
                 )
             )
-            boundary_logs = list(
-                await session.scalars(
-                    select(AuditLog).where(
-                        AuditLog.object_type == "relay_task",
-                        AuditLog.object_id == str(task_id),
-                        AuditLog.action == "relay.live_only_boundary",
+            excluded_ranges = (
+                await session.execute(
+                    select(
+                        RelaySourceExclusion.first_message_id, RelaySourceExclusion.last_message_id
+                    ).where(
+                        RelaySourceExclusion.task_id == task_id,
+                        RelaySourceExclusion.last_message_id >= task.normalized_start_message_id,
+                        RelaySourceExclusion.first_message_id <= end,
                     )
                 )
-            )
-            excluded_ranges = [
-                (cast(int, item.after["excluded_start"]), cast(int, item.after["excluded_end"]))
-                for item in boundary_logs
-                if item.after is not None
-                and type(item.after.get("excluded_start")) is int
-                and type(item.after.get("excluded_end")) is int
-            ]
+            ).all()
             interruptions = await self._timing_interruptions(session, task_id)
 
         issues: list[AuditIssue] = []

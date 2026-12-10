@@ -9,6 +9,7 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from relay.config import Settings
 from relay.domain import (
     AuditScope,
     AuditStatus,
@@ -19,9 +20,11 @@ from relay.domain import (
     TaskStatus,
     TextEntity,
 )
+from relay.maintenance import MaintenanceService
 from relay.models import AuditLog, Base, RelayAuditRun, RelayBatch, RelayTask
 from relay.queueing import serialize_message
 from relay.reconciliation import RelayReconciler
+from relay.repositories import TaskRepository
 
 NOW = datetime(2026, 9, 1, 8, 0, tzinfo=UTC)
 
@@ -77,12 +80,12 @@ async def database(tmp_path):
     await engine.dispose()
 
 
-async def create_task(database: LocalDatabase) -> RelayTask:
+async def create_task(database: LocalDatabase, *, target_chat_id: int = -2001) -> RelayTask:
     async with database.session() as session:
         task = RelayTask(
             source_chat_id=-1001,
             source_title="source",
-            target_chat_id=-2001,
+            target_chat_id=target_chat_id,
             target_title="target",
             start_message_id=1,
             normalized_start_message_id=1,
@@ -382,31 +385,29 @@ async def test_final_reconciliation_detects_missing_custom_emoji(database) -> No
 
 
 @pytest.mark.asyncio
-async def test_declared_live_only_exclusion_does_not_hide_undeclared_loss(database) -> None:
+async def test_live_only_exclusion_survives_log_cleanup_without_hiding_loss(database, tmp_path):
     task = await create_task(database)
+    other_task = await create_task(database, target_chat_id=-2002)
     source = [text_message(-1001, item, NOW) for item in [1, 2, 3]]
     first = batch_row(task.id, [source[0]], [101])
     await save_rows(database, first)
     async with database.session() as session:
-        session.add(
-            AuditLog(
-                admin_user_id=0,
-                action="relay.live_only_boundary",
-                object_type="relay_task",
-                object_id=str(task.id),
-                after={"excluded_start": 2, "excluded_end": 2},
-            )
-        )
+        repository = TaskRepository(session)
+        await repository.record_source_exclusion(task.id, 2, 2)
         # A different task's exclusion must never hide this task's missing post 3.
-        session.add(
-            AuditLog(
-                admin_user_id=0,
-                action="relay.live_only_boundary",
-                object_type="relay_task",
-                object_id="999",
-                after={"excluded_start": 3, "excluded_end": 3},
-            )
-        )
+        await repository.record_source_exclusion(other_task.id, 3, 3)
+        for log in await session.scalars(select(AuditLog)):
+            log.created_at = datetime.now(UTC) - timedelta(days=31)
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="123456:TEST_TOKEN",
+        database_url="sqlite+aiosqlite://",
+        media_snapshot_dir=tmp_path / "snapshots",
+        health_file=tmp_path / "healthy",
+    )
+    await MaintenanceService(database, settings)._cycle()
+    async with database.session() as session:
+        assert not (await session.scalars(select(AuditLog))).all()
     report = await RelayReconciler(
         database, AuditGateway(source, [text_message(-2001, 101, NOW)])
     ).audit_task(task.id, end_message_id=3)
@@ -421,15 +422,7 @@ async def test_declared_exclusion_includes_complete_ignored_album(database) -> N
     task = await create_task(database)
     source = [SourceMessage(-1001, item, NOW, text="old album", grouped_id=77) for item in [1, 2]]
     async with database.session() as session:
-        session.add(
-            AuditLog(
-                admin_user_id=0,
-                action="relay.live_only_boundary",
-                object_type="relay_task",
-                object_id=str(task.id),
-                after={"excluded_start": 1, "excluded_end": 2},
-            )
-        )
+        await TaskRepository(session).record_source_exclusion(task.id, 1, 2)
     report = await RelayReconciler(database, AuditGateway(source, [])).audit_task(
         task.id, end_message_id=2
     )

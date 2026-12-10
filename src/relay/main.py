@@ -162,6 +162,7 @@ async def run() -> None:
     maintenance_task: asyncio.Task[None] | None = None
     polling_task: asyncio.Task[None] | None = None
     menu_task: asyncio.Task[None] | None = None
+    reader_health_task: asyncio.Task[None] | None = None
     try:
         health.start()
         await database.acquire_instance_lock()
@@ -197,6 +198,12 @@ async def run() -> None:
             ).total_seconds()
             <= settings.maintenance_interval_seconds * 3
         )
+        health.readiness_checks["reader"] = lambda: account_pool.reader_ready
+        await guarded(account_pool.check_reader_readiness(), health.components)
+        reader_health_task = asyncio.create_task(
+            account_pool.monitor_reader_readiness(), name="relay-reader-health"
+        )
+        health.components["reader_health"] = reader_health_task
         health.state = "ready"
         health.publish()
         await guarded(asyncio.Future(), health.components)
@@ -211,6 +218,9 @@ async def run() -> None:
         if maintenance_task is not None:
             maintenance_task.cancel()
             await asyncio.gather(maintenance_task, return_exceptions=True)
+        if reader_health_task is not None:
+            reader_health_task.cancel()
+            await asyncio.gather(reader_health_task, return_exceptions=True)
         await admin_web.stop()
         await bot_login.close()
         await account_login.close()
