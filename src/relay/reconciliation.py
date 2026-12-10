@@ -20,6 +20,7 @@ from relay.domain import (
     BatchStatus,
     SourceMessage,
 )
+from relay.duplicate_audit import audit_unrecorded_duplicates
 from relay.models import AuditLog, RelayAuditRun, RelayBatch, RelaySourceExclusion, RelayTask
 from relay.queueing import deserialize_message, row_to_batch
 from relay.rules import custom_emoji_signature
@@ -530,6 +531,13 @@ class RelayReconciler:
                     )
                 )
 
+        duplicate_metrics: dict[str, object] = {}
+        if scope is AuditScope.MANUAL and target_messages:
+            duplicate_issues, duplicate_metrics = await audit_unrecorded_duplicates(
+                self.database, self.gateway, task.target_chat_id, target_ids, target_messages
+            )
+            issues.extend(duplicate_issues)
+
         inline_failed = sum(batch.audit_status is AuditStatus.FAILED for batch in successful)
         inline_warning = sum(batch.audit_status is AuditStatus.WARNING for batch in successful)
         metrics: dict[str, object] = {
@@ -552,6 +560,7 @@ class RelayReconciler:
                 and batch.error_code in {"MODE_SWITCH_LIVE_ONLY", "LIVE_ONLY_BOUNDARY"}
                 for batch in batches
             ),
+            **duplicate_metrics,
         }
         report = self._report(
             task_id,
